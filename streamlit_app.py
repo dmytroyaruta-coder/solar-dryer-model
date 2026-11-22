@@ -6915,6 +6915,733 @@ def calculate_corrected_heat_balance_stage24(
 
 
 
+
+def calculate_solar_position_stage25(
+    time_index: pd.DatetimeIndex,
+    latitude_deg: float,
+    longitude_deg: float,
+) -> pd.DataFrame:
+    """
+    Положення Сонця за алгоритмом NOAA.
+
+    Результати:
+      - solar_zenith_deg: зенітний кут Сонця, град;
+      - solar_elevation_deg: висота Сонця над горизонтом, град;
+      - solar_azimuth_deg: азимут Сонця, град від півночі за годинниковою стрілкою;
+      - solar_declination_deg: сонячне схилення, град;
+      - equation_of_time_min: рівняння часу, хв.
+    """
+    import numpy as np
+    import calendar
+
+    if not isinstance(time_index, pd.DatetimeIndex):
+        time_index = pd.DatetimeIndex(time_index)
+
+    if time_index.tz is None:
+        raise ValueError(
+            "Для розрахунку положення Сонця часовий ряд має містити часовий пояс."
+        )
+
+    lat_rad = np.radians(float(latitude_deg))
+
+    rows = []
+
+    for ts in time_index:
+        year_days = 366 if calendar.isleap(ts.year) else 365
+
+        local_hour = (
+            ts.hour
+            + ts.minute / 60.0
+            + ts.second / 3600.0
+        )
+
+        gamma = (
+            2.0 * np.pi / year_days
+            * (
+                ts.dayofyear
+                - 1
+                + (local_hour - 12.0) / 24.0
+            )
+        )
+
+        eq_time_min = (
+            229.18
+            * (
+                0.000075
+                + 0.001868 * np.cos(gamma)
+                - 0.032077 * np.sin(gamma)
+                - 0.014615 * np.cos(2.0 * gamma)
+                - 0.040849 * np.sin(2.0 * gamma)
+            )
+        )
+
+        decl_rad = (
+            0.006918
+            - 0.399912 * np.cos(gamma)
+            + 0.070257 * np.sin(gamma)
+            - 0.006758 * np.cos(2.0 * gamma)
+            + 0.000907 * np.sin(2.0 * gamma)
+            - 0.002697 * np.cos(3.0 * gamma)
+            + 0.00148 * np.sin(3.0 * gamma)
+        )
+
+        utc_offset_h = (
+            ts.utcoffset().total_seconds()
+            / 3600.0
+        )
+
+        time_offset_min = (
+            eq_time_min
+            + 4.0 * float(longitude_deg)
+            - 60.0 * utc_offset_h
+        )
+
+        true_solar_time_min = (
+            local_hour * 60.0
+            + time_offset_min
+        ) % 1440.0
+
+        hour_angle_deg = (
+            true_solar_time_min / 4.0
+            - 180.0
+        )
+
+        hour_angle_rad = np.radians(
+            hour_angle_deg
+        )
+
+        cos_zenith = (
+            np.sin(lat_rad)
+            * np.sin(decl_rad)
+            + np.cos(lat_rad)
+            * np.cos(decl_rad)
+            * np.cos(hour_angle_rad)
+        )
+
+        cos_zenith = float(
+            np.clip(
+                cos_zenith,
+                -1.0,
+                1.0,
+            )
+        )
+
+        zenith_rad = np.arccos(
+            cos_zenith
+        )
+
+        zenith_deg = float(
+            np.degrees(
+                zenith_rad
+            )
+        )
+
+        elevation_deg = (
+            90.0
+            - zenith_deg
+        )
+
+        # Азимут: 0° — північ, 90° — схід, 180° — південь.
+        azimuth_rad = np.arctan2(
+            np.sin(hour_angle_rad),
+            (
+                np.cos(hour_angle_rad)
+                * np.sin(lat_rad)
+                - np.tan(decl_rad)
+                * np.cos(lat_rad)
+            ),
+        )
+
+        azimuth_deg = (
+            np.degrees(
+                azimuth_rad
+            )
+            + 180.0
+        ) % 360.0
+
+        rows.append(
+            {
+                "equation_of_time_min": float(
+                    eq_time_min
+                ),
+                "solar_declination_deg": float(
+                    np.degrees(
+                        decl_rad
+                    )
+                ),
+                "solar_hour_angle_deg": float(
+                    hour_angle_deg
+                ),
+                "solar_zenith_deg": float(
+                    zenith_deg
+                ),
+                "solar_elevation_deg": float(
+                    elevation_deg
+                ),
+                "solar_azimuth_deg": float(
+                    azimuth_deg
+                ),
+            }
+        )
+
+    return pd.DataFrame(
+        rows,
+        index=time_index,
+    )
+
+
+def calculate_collector_plane_irradiance_stage25(
+    weather_df: pd.DataFrame,
+    latitude_deg: float,
+    longitude_deg: float,
+    tilt_deg: float,
+    surface_azimuth_deg: float,
+    ground_albedo: float,
+) -> pd.DataFrame:
+    """
+    Перерахунок GHI, DNI та DHI з горизонтальної площини
+    на площину нерухомого плоского колектора.
+
+    Використовується ізотропна модель небосхилу:
+
+        G_POA = G_b + G_d + G_g
+
+        G_b = DNI * max(cos(theta), 0)
+
+        G_d = DHI * (1 + cos(beta))/2
+
+        G_g = GHI * rho_g * (1 - cos(beta))/2
+
+    де:
+      beta — кут нахилу колектора до горизонту;
+      theta — кут падіння прямого випромінювання;
+      rho_g — альбедо поверхні землі.
+    """
+    import numpy as np
+
+    required = {
+        "ALLSKY_SFC_SW_DWN",
+        "ALLSKY_SFC_SW_DNI",
+        "ALLSKY_SFC_SW_DIFF",
+        "T2M",
+    }
+
+    missing = required - set(
+        weather_df.columns
+    )
+
+    if missing:
+        raise ValueError(
+            "Для етапу 25 відсутні погодні параметри: "
+            + ", ".join(
+                sorted(missing)
+            )
+        )
+
+    if not (0.0 <= float(tilt_deg) <= 90.0):
+        raise ValueError(
+            "Кут нахилу колектора β має бути в межах 0–90°."
+        )
+
+    if not (0.0 <= float(surface_azimuth_deg) <= 360.0):
+        raise ValueError(
+            "Азимут колектора γ має бути в межах 0–360°."
+        )
+
+    if not (0.0 <= float(ground_albedo) <= 1.0):
+        raise ValueError(
+            "Альбедо ρg має бути в межах 0–1."
+        )
+
+    result = weather_df.copy()
+
+    solar_position = calculate_solar_position_stage25(
+        time_index=result.index,
+        latitude_deg=float(
+            latitude_deg
+        ),
+        longitude_deg=float(
+            longitude_deg
+        ),
+    )
+
+    for col in solar_position.columns:
+        result[col] = (
+            solar_position[col]
+        )
+
+    ghi = pd.to_numeric(
+        result[
+            "ALLSKY_SFC_SW_DWN"
+        ],
+        errors="coerce",
+    ).clip(lower=0.0)
+
+    dni = pd.to_numeric(
+        result[
+            "ALLSKY_SFC_SW_DNI"
+        ],
+        errors="coerce",
+    ).clip(lower=0.0)
+
+    dhi = pd.to_numeric(
+        result[
+            "ALLSKY_SFC_SW_DIFF"
+        ],
+        errors="coerce",
+    ).clip(lower=0.0)
+
+    beta_rad = np.radians(
+        float(tilt_deg)
+    )
+
+    zenith_rad = np.radians(
+        result[
+            "solar_zenith_deg"
+        ].to_numpy(
+            dtype=float
+        )
+    )
+
+    solar_azimuth_rad = np.radians(
+        result[
+            "solar_azimuth_deg"
+        ].to_numpy(
+            dtype=float
+        )
+    )
+
+    surface_azimuth_rad = np.radians(
+        float(
+            surface_azimuth_deg
+        )
+    )
+
+    cos_aoi = (
+        np.cos(
+            zenith_rad
+        )
+        * np.cos(
+            beta_rad
+        )
+        + np.sin(
+            zenith_rad
+        )
+        * np.sin(
+            beta_rad
+        )
+        * np.cos(
+            solar_azimuth_rad
+            - surface_azimuth_rad
+        )
+    )
+
+    sun_above_horizon = (
+        result[
+            "solar_elevation_deg"
+        ].to_numpy(
+            dtype=float
+        )
+        > 0.0
+    )
+
+    cos_aoi = np.where(
+        sun_above_horizon,
+        np.maximum(
+            cos_aoi,
+            0.0,
+        ),
+        0.0,
+    )
+
+    aoi_deg = np.degrees(
+        np.arccos(
+            np.clip(
+                cos_aoi,
+                0.0,
+                1.0,
+            )
+        )
+    )
+
+    poa_beam = (
+        dni.to_numpy(
+            dtype=float
+        )
+        * cos_aoi
+    )
+
+    poa_sky_diffuse = (
+        dhi.to_numpy(
+            dtype=float
+        )
+        * (
+            1.0
+            + np.cos(
+                beta_rad
+            )
+        )
+        / 2.0
+    )
+
+    poa_ground = (
+        ghi.to_numpy(
+            dtype=float
+        )
+        * float(
+            ground_albedo
+        )
+        * (
+            1.0
+            - np.cos(
+                beta_rad
+            )
+        )
+        / 2.0
+    )
+
+    poa_global = (
+        poa_beam
+        + poa_sky_diffuse
+        + poa_ground
+    )
+
+    result[
+        "collector_tilt_deg"
+    ] = float(
+        tilt_deg
+    )
+
+    result[
+        "collector_surface_azimuth_deg"
+    ] = float(
+        surface_azimuth_deg
+    )
+
+    result[
+        "collector_ground_albedo"
+    ] = float(
+        ground_albedo
+    )
+
+    result[
+        "collector_aoi_deg"
+    ] = aoi_deg
+
+    result[
+        "collector_poa_beam_w_m2"
+    ] = poa_beam
+
+    result[
+        "collector_poa_sky_diffuse_w_m2"
+    ] = poa_sky_diffuse
+
+    result[
+        "collector_poa_ground_w_m2"
+    ] = poa_ground
+
+    result[
+        "collector_poa_global_w_m2"
+    ] = poa_global
+
+    return result
+
+
+def calculate_collector_useful_power_stage25(
+    collector_resource_df: pd.DataFrame,
+    eta0: float,
+    a1_w_m2_k: float,
+    a2_w_m2_k2: float,
+    inlet_fluid_temperature_c,
+    collector_area_m2: float | None = None,
+) -> tuple[pd.DataFrame, dict[str, float | str]]:
+    """
+    Корисна теплова потужність плоского рідинного колектора
+    за спрощеною квадратичною характеристикою ISO 9806.
+
+    Питома корисна потужність:
+
+        q_u = max[
+            eta0 * G_POA
+            - a1 * (T_i - T_a)
+            - a2 * (T_i - T_a)^2,
+            0
+        ]
+
+    де:
+      eta0 — оптичний ККД за нульової різниці температур;
+      a1 — лінійний коефіцієнт теплових втрат, Вт/(м²·К);
+      a2 — квадратичний коефіцієнт, Вт/(м²·К²);
+      T_i — температура теплоносія на вході в колектор, °C;
+      T_a — температура зовнішнього повітря, °C;
+      G_POA — опромінення в площині колектора, Вт/м².
+
+    Поправка IAM на кут падіння на цьому етапі не вводиться,
+    якщо немає паспортної IAM-характеристики конкретного колектора.
+    """
+    import numpy as np
+
+    required = {
+        "collector_poa_global_w_m2",
+        "T2M",
+    }
+
+    missing = required - set(
+        collector_resource_df.columns
+    )
+
+    if missing:
+        raise ValueError(
+            "Для розрахунку колектора відсутні: "
+            + ", ".join(
+                sorted(missing)
+            )
+        )
+
+    if not (
+        0.0
+        < float(
+            eta0
+        )
+        <= 1.0
+    ):
+        raise ValueError(
+            "η0 має бути в межах 0<η0≤1."
+        )
+
+    if float(
+        a1_w_m2_k
+    ) < 0:
+        raise ValueError(
+            "a1 не може бути від'ємним."
+        )
+
+    if float(
+        a2_w_m2_k2
+    ) < 0:
+        raise ValueError(
+            "a2 не може бути від'ємним."
+        )
+
+    result = collector_resource_df.copy()
+
+    if isinstance(
+        inlet_fluid_temperature_c,
+        pd.Series,
+    ):
+        t_in = pd.to_numeric(
+            inlet_fluid_temperature_c,
+            errors="coerce",
+        ).reindex(
+            result.index
+        )
+    else:
+        t_in = pd.Series(
+            float(
+                inlet_fluid_temperature_c
+            ),
+            index=result.index,
+            dtype="float64",
+        )
+
+    t_amb = pd.to_numeric(
+        result["T2M"],
+        errors="coerce",
+    )
+
+    g_poa = pd.to_numeric(
+        result[
+            "collector_poa_global_w_m2"
+        ],
+        errors="coerce",
+    ).clip(lower=0.0)
+
+    delta_t_k = (
+        t_in
+        - t_amb
+    )
+
+    q_useful_w_m2_raw = (
+        float(
+            eta0
+        )
+        * g_poa
+        - float(
+            a1_w_m2_k
+        )
+        * delta_t_k
+        - float(
+            a2_w_m2_k2
+        )
+        * delta_t_k.pow(2)
+    )
+
+    q_useful_w_m2 = (
+        q_useful_w_m2_raw
+        .clip(lower=0.0)
+    )
+
+    eta_inst = pd.Series(
+        np.nan,
+        index=result.index,
+        dtype="float64",
+    )
+
+    positive_g = (
+        g_poa > 0
+    )
+
+    eta_inst.loc[
+        positive_g
+    ] = (
+        q_useful_w_m2.loc[
+            positive_g
+        ]
+        / g_poa.loc[
+            positive_g
+        ]
+    )
+
+    result[
+        "collector_inlet_fluid_temp_c"
+    ] = t_in
+
+    result[
+        "collector_delta_t_k"
+    ] = delta_t_k
+
+    result[
+        "collector_eta_instantaneous"
+    ] = eta_inst
+
+    result[
+        "collector_useful_specific_kw_m2"
+    ] = (
+        q_useful_w_m2
+        / 1000.0
+    )
+
+    result[
+        "collector_useful_specific_raw_kw_m2"
+    ] = (
+        q_useful_w_m2_raw
+        / 1000.0
+    )
+
+    dt_h = None
+
+    if len(result.index) >= 2:
+        dt_h = (
+            (
+                result.index[1]
+                - result.index[0]
+            ).total_seconds()
+            / 3600.0
+        )
+
+    if dt_h is None or dt_h <= 0:
+        raise ValueError(
+            "Не вдалося визначити часовий крок профілю."
+        )
+
+    result[
+        "collector_useful_specific_energy_kwh_m2_interval"
+    ] = (
+        result[
+            "collector_useful_specific_kw_m2"
+        ]
+        * dt_h
+    )
+
+    total_specific_energy_kwh_m2 = float(
+        result[
+            "collector_useful_specific_energy_kwh_m2_interval"
+        ].sum()
+    )
+
+    if (
+        collector_area_m2 is not None
+        and pd.notna(
+            collector_area_m2
+        )
+        and float(
+            collector_area_m2
+        ) > 0
+    ):
+        area = float(
+            collector_area_m2
+        )
+
+        result[
+            "collector_useful_power_kw"
+        ] = (
+            result[
+                "collector_useful_specific_kw_m2"
+            ]
+            * area
+        )
+
+        result[
+            "collector_useful_energy_kwh_interval"
+        ] = (
+            result[
+                "collector_useful_power_kw"
+            ]
+            * dt_h
+        )
+
+        total_energy_kwh = float(
+            result[
+                "collector_useful_energy_kwh_interval"
+            ].sum()
+        )
+
+        peak_power_kw = float(
+            result[
+                "collector_useful_power_kw"
+            ].max()
+        )
+
+    else:
+        area = float("nan")
+        total_energy_kwh = float("nan")
+        peak_power_kw = float("nan")
+
+    summary = {
+        "collector_area_m2": area,
+        "eta0": float(
+            eta0
+        ),
+        "a1_w_m2_k": float(
+            a1_w_m2_k
+        ),
+        "a2_w_m2_k2": float(
+            a2_w_m2_k2
+        ),
+        "total_specific_energy_kwh_m2": (
+            total_specific_energy_kwh_m2
+        ),
+        "peak_specific_power_kw_m2": float(
+            result[
+                "collector_useful_specific_kw_m2"
+            ].max()
+        ),
+        "total_useful_energy_kwh": (
+            total_energy_kwh
+        ),
+        "peak_useful_power_kw": (
+            peak_power_kw
+        ),
+        "iam_status": (
+            "IAM не враховано: потрібна паспортна "
+            "кутова характеристика конкретного колектора"
+        ),
+    }
+
+    return result, summary
+
+
+
 def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
     """Готує CSV у кодуванні UTF-8 з BOM для Excel."""
     return df.reset_index().to_csv(
@@ -6930,7 +7657,7 @@ st.set_page_config(
 
 st.title("Модель комплексної сонячної сушарки")
 st.caption(
-    "Етапи 1–24: вихідні дані, масовий баланс, режими, "
+    "Етапи 1–25: вихідні дані, масовий баланс, режими, "
     "погодні дані, психрометрія, геометрія, кінетика Page, "
     "рівноважна вологість та формування системи "
     "тепло- і масообміну сушильної камери."
@@ -6943,7 +7670,7 @@ except Exception as exc:
     st.error(str(exc))
     st.stop()
 
-tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure = st.tabs(
+tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector = st.tabs(
     [
         "1. Продукт",
         "2. Тривалість і режими",
@@ -6964,6 +7691,7 @@ tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, t
         "17. Рекуперація",
         "18. Зведений тепловий баланс",
         "19. Динаміка продукту і конструкції",
+        "20. Сонячний колектор",
     ]
 )
 
@@ -7450,9 +8178,9 @@ with tab_weather:
                 ]
             ].rename(
                 columns={
-                    "ALLSKY_SFC_SW_DWN": "GHI — сумарне випромінювання, кВт·год/м²",
-                    "ALLSKY_SFC_SW_DNI": "DNI — пряме нормальне випромінювання, кВт·год/м²",
-                    "ALLSKY_SFC_SW_DIFF": "DHI — розсіяне випромінювання, кВт·год/м²",
+                    "ALLSKY_SFC_SW_DWN": "GHI — сумарна горизонтальна опроміненість, Вт/м²",
+                    "ALLSKY_SFC_SW_DNI": "DNI — пряма нормальна опроміненість, Вт/м²",
+                    "ALLSKY_SFC_SW_DIFF": "DHI — розсіяна горизонтальна опроміненість, Вт/м²",
                 }
             ),
             use_container_width=True,
@@ -13413,3 +14141,668 @@ with tab_dynamic_closure:
                     "Завантажити сценарії п.24", data=dataframe_to_csv_bytes(corrected_scenarios24),
                     file_name="stage24_corrected_heat_balance_scenarios.csv", mime="text/csv", width="stretch", key="download_stage24_scenarios_v2"
                 )
+
+
+# ---------------------------------------------------------------------
+# 20. ВОДЯНИЙ СОНЯЧНИЙ КОЛЕКТОР
+# ---------------------------------------------------------------------
+with tab_solar_collector:
+    st.subheader(
+        "Етап 25. Часовий профіль корисної теплової потужності водяного сонячного колектора"
+    )
+
+    st.caption(
+        "Етап складається з двох частин: "
+        "перерахунку сонячної опроміненості на похилу площину колектора "
+        "та розрахунку його корисної теплової потужності за паспортною "
+        "характеристикою ефективності."
+    )
+
+    if "weather_model" not in st.session_state:
+        st.warning(
+            "Спочатку сформуйте погодний часовий ряд NASA POWER у вкладці 3."
+        )
+
+    else:
+        weather25 = st.session_state[
+            "weather_model"
+        ].copy()
+
+        st.markdown(
+            "#### 25A. Сонячна опроміненість у площині колектора"
+        )
+
+        st.markdown(
+            "**Формула 25.1 — зенітний кут Сонця**"
+        )
+
+        st.latex(
+            r"\cos\theta_z="
+            r"\sin\varphi\sin\delta_s"
+            r"+\cos\varphi\cos\delta_s\cos\omega"
+        )
+
+        st.caption(
+            "Позначення: θz — зенітний кут Сонця, град; "
+            "φ — географічна широта, град; "
+            "δs — сонячне схилення, град; "
+            "ω — годинний кут Сонця, град. "
+            "Джерело: NOAA, General Solar Position Calculations."
+        )
+
+        st.markdown(
+            "**Формула 25.2 — кут падіння прямого сонячного випромінювання на колектор**"
+        )
+
+        st.latex(
+            r"\cos\theta="
+            r"\cos\theta_z\cos\beta"
+            r"+\sin\theta_z\sin\beta"
+            r"\cos(\gamma_s-\gamma_c)"
+        )
+
+        st.caption(
+            "Позначення: θ — кут падіння на площину колектора, град; "
+            "β — кут нахилу колектора до горизонту, град; "
+            "γs — азимут Сонця, град; γc — азимут колектора, град. "
+            "Азимути відлічуються від півночі за годинниковою стрілкою."
+        )
+
+        st.markdown(
+            "**Формула 25.3 — пряма складова опроміненості на похилій площині**"
+        )
+
+        st.latex(
+            r"G_{b,\mathrm{POA}}="
+            r"DNI\max(\cos\theta,0)"
+        )
+
+        st.markdown(
+            "**Формула 25.4 — розсіяна складова за ізотропною моделлю небосхилу**"
+        )
+
+        st.latex(
+            r"G_{d,\mathrm{POA}}="
+            r"DHI\frac{1+\cos\beta}{2}"
+        )
+
+        st.caption(
+            "Джерело: ізотропна модель небосхилу, "
+            "PV Performance Modeling Collaborative / Sandia."
+        )
+
+        st.markdown(
+            "**Формула 25.5 — відбита від земної поверхні складова**"
+        )
+
+        st.latex(
+            r"G_{g,\mathrm{POA}}="
+            r"GHI\,\rho_g"
+            r"\frac{1-\cos\beta}{2}"
+        )
+
+        st.caption(
+            "Позначення: ρg — альбедо земної поверхні, –. "
+            "Джерело: PV Performance Modeling Collaborative / Sandia."
+        )
+
+        st.markdown(
+            "**Формула 25.6 — сумарна опроміненість у площині колектора**"
+        )
+
+        st.latex(
+            r"G_{\mathrm{POA}}="
+            r"G_{b,\mathrm{POA}}"
+            r"+G_{d,\mathrm{POA}}"
+            r"+G_{g,\mathrm{POA}}"
+        )
+
+        st.markdown(
+            "#### Вихідні параметри колектора"
+        )
+
+        st.caption(
+            "Параметри вводяться один раз і застосовуються після натискання "
+            "кнопки «Зберегти параметри п.25». "
+            "η₀, a₁ та a₂ потрібно брати з паспорта або сертифіката "
+            "конкретного колектора для тієї самої базової площі, "
+            "що використовується в розрахунку."
+        )
+
+        default_collector25 = pd.DataFrame(
+            [
+                {
+                    "tilt_deg": None,
+                    "azimuth_deg": None,
+                    "ground_albedo": None,
+                    "gross_area_m2": None,
+                    "eta0": None,
+                    "a1_w_m2_k": None,
+                    "a2_w_m2_k2": None,
+                    "reference_inlet_temp_c": None,
+                    "source_note": "",
+                }
+            ]
+        )
+
+        collector_form_source25 = st.session_state.get(
+            "stage25_saved_collector_inputs",
+            default_collector25,
+        )
+
+        with st.form(
+            "stage25_collector_input_form",
+            clear_on_submit=False,
+        ):
+            collector_editor25 = st.data_editor(
+                collector_form_source25,
+                hide_index=True,
+                width="stretch",
+                key="stage25_collector_editor",
+                column_config={
+                    "tilt_deg": st.column_config.NumberColumn(
+                        "β, °",
+                        min_value=0.0,
+                        max_value=90.0,
+                        step=0.1,
+                        format="%.1f",
+                        help="Кут нахилу колектора до горизонту.",
+                    ),
+                    "azimuth_deg": st.column_config.NumberColumn(
+                        "γc, °",
+                        min_value=0.0,
+                        max_value=360.0,
+                        step=1.0,
+                        format="%.1f",
+                        help="0° — північ, 90° — схід, 180° — південь.",
+                    ),
+                    "ground_albedo": st.column_config.NumberColumn(
+                        "ρg, –",
+                        min_value=0.0,
+                        max_value=1.0,
+                        step=0.01,
+                        format="%.2f",
+                    ),
+                    "gross_area_m2": st.column_config.NumberColumn(
+                        "Ag, м²",
+                        min_value=0.0,
+                        step=0.1,
+                        format="%.3f",
+                        help="Сумарна брутто-площа колекторів. Може залишатися порожньою для питомого розрахунку.",
+                    ),
+                    "eta0": st.column_config.NumberColumn(
+                        "η₀, –",
+                        min_value=0.0,
+                        max_value=1.0,
+                        step=0.001,
+                        format="%.3f",
+                    ),
+                    "a1_w_m2_k": st.column_config.NumberColumn(
+                        "a₁, Вт/(м²·К)",
+                        min_value=0.0,
+                        step=0.001,
+                        format="%.3f",
+                    ),
+                    "a2_w_m2_k2": st.column_config.NumberColumn(
+                        "a₂, Вт/(м²·К²)",
+                        min_value=0.0,
+                        step=0.0001,
+                        format="%.4f",
+                    ),
+                    "reference_inlet_temp_c": st.column_config.NumberColumn(
+                        "Ti,ref, °C",
+                        step=0.1,
+                        format="%.2f",
+                        help=(
+                            "Розрахункова температура теплоносія на вході. "
+                            "На етапі 26 вона буде замінена на Ti(t) з моделі теплового акумулятора."
+                        ),
+                    ),
+                    "source_note": st.column_config.TextColumn(
+                        "Джерело / примітка",
+                    ),
+                },
+            )
+
+            collector_submit25 = st.form_submit_button(
+                "Зберегти параметри п.25",
+                type="primary",
+                use_container_width=True,
+            )
+
+        if collector_submit25:
+            st.session_state[
+                "stage25_saved_collector_inputs"
+            ] = collector_editor25.copy()
+
+            st.success(
+                "Параметри п.25 збережено."
+            )
+
+        if "stage25_saved_collector_inputs" in st.session_state:
+            collector_inputs25 = (
+                st.session_state[
+                    "stage25_saved_collector_inputs"
+                ]
+                .iloc[0]
+            )
+
+            def _num25(name):
+                value = pd.to_numeric(
+                    pd.Series(
+                        [
+                            collector_inputs25[
+                                name
+                            ]
+                        ]
+                    ),
+                    errors="coerce",
+                ).iloc[0]
+
+                return (
+                    None
+                    if pd.isna(value)
+                    else float(value)
+                )
+
+            tilt25 = _num25(
+                "tilt_deg"
+            )
+
+            azimuth25 = _num25(
+                "azimuth_deg"
+            )
+
+            albedo25 = _num25(
+                "ground_albedo"
+            )
+
+            area25 = _num25(
+                "gross_area_m2"
+            )
+
+            eta025 = _num25(
+                "eta0"
+            )
+
+            a1_25 = _num25(
+                "a1_w_m2_k"
+            )
+
+            a2_25 = _num25(
+                "a2_w_m2_k2"
+            )
+
+            t_in_ref25 = _num25(
+                "reference_inlet_temp_c"
+            )
+
+            geometry_ready25 = all(
+                value is not None
+                for value in [
+                    tilt25,
+                    azimuth25,
+                    albedo25,
+                ]
+            )
+
+            performance_ready25 = all(
+                value is not None
+                for value in [
+                    eta025,
+                    a1_25,
+                    a2_25,
+                    t_in_ref25,
+                ]
+            )
+
+            if not geometry_ready25:
+                st.info(
+                    "Для перерахунку сонячного випромінювання потрібно "
+                    "заповнити β, γc та ρg."
+                )
+
+            else:
+                try:
+                    collector_resource25 = (
+                        calculate_collector_plane_irradiance_stage25(
+                            weather_df=weather25,
+                            latitude_deg=float(
+                                latitude
+                            ),
+                            longitude_deg=float(
+                                longitude
+                            ),
+                            tilt_deg=float(
+                                tilt25
+                            ),
+                            surface_azimuth_deg=float(
+                                azimuth25
+                            ),
+                            ground_albedo=float(
+                                albedo25
+                            ),
+                        )
+                    )
+
+                except Exception as exc:
+                    st.error(
+                        str(exc)
+                    )
+
+                else:
+                    st.session_state[
+                        "stage25_collector_resource_profile"
+                    ] = collector_resource25
+
+                    dt_h25 = (
+                        float(
+                            model_step_minutes
+                        )
+                        / 60.0
+                    )
+
+                    poa_energy25 = float(
+                        (
+                            collector_resource25[
+                                "collector_poa_global_w_m2"
+                            ]
+                            / 1000.0
+                            * dt_h25
+                        ).sum()
+                    )
+
+                    ghi_energy25 = float(
+                        (
+                            pd.to_numeric(
+                                collector_resource25[
+                                    "ALLSKY_SFC_SW_DWN"
+                                ],
+                                errors="coerce",
+                            )
+                            .fillna(0.0)
+                            / 1000.0
+                            * dt_h25
+                        ).sum()
+                    )
+
+                    r1, r2, r3, r4 = st.columns(4)
+
+                    r1.metric(
+                        "GHI за 36 год",
+                        f"{ghi_energy25:.3f} кВт·год/м²",
+                    )
+
+                    r2.metric(
+                        "GPOA за 36 год",
+                        f"{poa_energy25:.3f} кВт·год/м²",
+                    )
+
+                    r3.metric(
+                        "Максимальна GPOA",
+                        (
+                            f"{collector_resource25['collector_poa_global_w_m2'].max():.1f} "
+                            "Вт/м²"
+                        ),
+                    )
+
+                    r4.metric(
+                        "Кут нахилу β",
+                        f"{tilt25:.1f}°",
+                    )
+
+                    st.markdown(
+                        "**Графік 25.1 — складові сонячної опроміненості на площині колектора**"
+                    )
+
+                    st.line_chart(
+                        collector_resource25[
+                            [
+                                "collector_poa_beam_w_m2",
+                                "collector_poa_sky_diffuse_w_m2",
+                                "collector_poa_ground_w_m2",
+                                "collector_poa_global_w_m2",
+                            ]
+                        ].rename(
+                            columns={
+                                "collector_poa_beam_w_m2": (
+                                    "Пряма Gb,POA, Вт/м²"
+                                ),
+                                "collector_poa_sky_diffuse_w_m2": (
+                                    "Розсіяна Gd,POA, Вт/м²"
+                                ),
+                                "collector_poa_ground_w_m2": (
+                                    "Відбита Gg,POA, Вт/м²"
+                                ),
+                                "collector_poa_global_w_m2": (
+                                    "Сумарна GPOA, Вт/м²"
+                                ),
+                            }
+                        ),
+                        width="stretch",
+                    )
+
+                    st.markdown(
+                        "#### 25B. Корисна теплова потужність колектора"
+                    )
+
+                    st.markdown(
+                        "**Формула 25.7 — квадратична характеристика теплової ефективності колектора**"
+                    )
+
+                    st.latex(
+                        r"\eta_{\mathrm{th}}="
+                        r"\eta_0"
+                        r"-a_1\frac{T_i-T_a}{G_{\mathrm{POA}}}"
+                        r"-a_2\frac{(T_i-T_a)^2}{G_{\mathrm{POA}}}"
+                    )
+
+                    st.markdown(
+                        "**Формула 25.8 — питома корисна теплова потужність**"
+                    )
+
+                    st.latex(
+                        r"\dot q_u="
+                        r"\max\left["
+                        r"\eta_0G_{\mathrm{POA}}"
+                        r"-a_1(T_i-T_a)"
+                        r"-a_2(T_i-T_a)^2,"
+                        r"0\right]"
+                    )
+
+                    st.caption(
+                        "Позначення: ηth — миттєва теплова ефективність; "
+                        "η₀ — ефективність за нульової різниці температур; "
+                        "a₁ — лінійний коефіцієнт теплових втрат, Вт/(м²·К); "
+                        "a₂ — квадратичний коефіцієнт, Вт/(м²·К²); "
+                        "Ti — температура теплоносія на вході, °C; "
+                        "Ta — температура зовнішнього повітря, °C; "
+                        "GPOA — сумарна опроміненість у площині колектора, Вт/м². "
+                        "Джерело: ISO 9806 / SRCC OG-100, спрощена квадратична характеристика."
+                    )
+
+                    if not performance_ready25:
+                        st.info(
+                            "Профіль GPOA вже розраховано. "
+                            "Для визначення корисної теплової потужності "
+                            "потрібно додатково заповнити η₀, a₁, a₂ та Ti,ref."
+                        )
+
+                    else:
+                        try:
+                            (
+                                collector_profile25,
+                                collector_summary25,
+                            ) = calculate_collector_useful_power_stage25(
+                                collector_resource_df=(
+                                    collector_resource25
+                                ),
+                                eta0=float(
+                                    eta025
+                                ),
+                                a1_w_m2_k=float(
+                                    a1_25
+                                ),
+                                a2_w_m2_k2=float(
+                                    a2_25
+                                ),
+                                inlet_fluid_temperature_c=float(
+                                    t_in_ref25
+                                ),
+                                collector_area_m2=(
+                                    area25
+                                ),
+                            )
+
+                        except Exception as exc:
+                            st.error(
+                                str(exc)
+                            )
+
+                        else:
+                            st.session_state[
+                                "stage25_collector_profile"
+                            ] = collector_profile25
+
+                            st.session_state[
+                                "stage25_collector_summary"
+                            ] = collector_summary25
+
+                            st.session_state[
+                                "stage25_collector_parameters"
+                            ] = {
+                                "tilt_deg": tilt25,
+                                "azimuth_deg": azimuth25,
+                                "ground_albedo": albedo25,
+                                "gross_area_m2": area25,
+                                "eta0": eta025,
+                                "a1_w_m2_k": a1_25,
+                                "a2_w_m2_k2": a2_25,
+                                "reference_inlet_temp_c": (
+                                    t_in_ref25
+                                ),
+                            }
+
+                            c1, c2, c3, c4 = st.columns(4)
+
+                            c1.metric(
+                                "Ti,ref",
+                                f"{t_in_ref25:.2f} °C",
+                            )
+
+                            c2.metric(
+                                "Макс. q̇u",
+                                (
+                                    f"{collector_summary25['peak_specific_power_kw_m2']:.3f} "
+                                    "кВт/м²"
+                                ),
+                            )
+
+                            c3.metric(
+                                "qu за 36 год",
+                                (
+                                    f"{collector_summary25['total_specific_energy_kwh_m2']:.3f} "
+                                    "кВт·год/м²"
+                                ),
+                            )
+
+                            if pd.notna(
+                                collector_summary25[
+                                    "total_useful_energy_kwh"
+                                ]
+                            ):
+                                c4.metric(
+                                    "Qu за 36 год",
+                                    (
+                                        f"{collector_summary25['total_useful_energy_kwh']:.3f} "
+                                        "кВт·год"
+                                    ),
+                                )
+                            else:
+                                c4.metric(
+                                    "Qu за 36 год",
+                                    "потрібна Ag",
+                                )
+
+                            st.markdown(
+                                "**Графік 25.2 — питома корисна теплова потужність колектора**"
+                            )
+
+                            st.line_chart(
+                                collector_profile25[
+                                    [
+                                        "collector_poa_global_w_m2",
+                                        "collector_useful_specific_kw_m2",
+                                    ]
+                                ].rename(
+                                    columns={
+                                        "collector_poa_global_w_m2": (
+                                            "GPOA, Вт/м²"
+                                        ),
+                                        "collector_useful_specific_kw_m2": (
+                                            "q̇u, кВт/м²"
+                                        ),
+                                    }
+                                ),
+                                width="stretch",
+                            )
+
+                            if (
+                                area25 is not None
+                                and area25 > 0
+                            ):
+                                st.markdown(
+                                    "**Графік 25.3 — корисна теплова потужність заданої площі колектора**"
+                                )
+
+                                st.line_chart(
+                                    collector_profile25[
+                                        [
+                                            "collector_useful_power_kw",
+                                        ]
+                                    ].rename(
+                                        columns={
+                                            "collector_useful_power_kw": (
+                                                "Корисна теплова потужність Q̇u, кВт"
+                                            ),
+                                        }
+                                    ),
+                                    width="stretch",
+                                )
+
+                            st.warning(
+                                "Ti,ref використовується лише як розрахунковий "
+                                "сценарій етапу 25. На етапі 26 температура "
+                                "теплоносія на вході Ti(t) повинна надходити "
+                                "з нестаціонарної моделі теплового акумулятора. "
+                                "Поправка IAM на кут падіння поки не враховується, "
+                                "оскільки потрібна паспортна IAM-характеристика "
+                                "конкретного колектора."
+                            )
+
+                            st.download_button(
+                                "Завантажити часовий ряд п.25",
+                                data=dataframe_to_csv_bytes(
+                                    collector_profile25
+                                ),
+                                file_name=(
+                                    "stage25_solar_collector_profile.csv"
+                                ),
+                                mime="text/csv",
+                                width="stretch",
+                                key="download_stage25_collector_profile",
+                            )
+
+                    st.download_button(
+                        "Завантажити сонячний ресурс у площині колектора",
+                        data=dataframe_to_csv_bytes(
+                            collector_resource25
+                        ),
+                        file_name=(
+                            "stage25_collector_plane_irradiance.csv"
+                        ),
+                        mime="text/csv",
+                        width="stretch",
+                        key="download_stage25_poa",
+                    )
+
