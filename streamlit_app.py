@@ -7709,521 +7709,537 @@ def calculate_collector_useful_power_stage25(
 
 
 # ============================================================================
-# ЕТАПИ 26–27. НЕСТАЦІОНАРНИЙ АКУМУЛЯТОР ВОДА + PCM ТА ЙОГО ПОПЕРЕДНІЙ ПІДБІР
+# ЕТАПИ 26–29. НАВАНТАЖЕННЯ -> ВЛАСТИВОСТІ -> АВТОПІДБІР -> ДИНАМІЧНА ПЕРЕВІРКА
 # ============================================================================
 
-def stage26_pcm_specific_enthalpy_kj_kg(temperature_c: float, cfg: dict) -> float:
-    """Неперервна ентальпія PCM відносно T_s, кДж/кг; явна+прихована теплота."""
-    t = float(temperature_c)
-    ts, tl = cfg['pcm_solidus_c'], cfg['pcm_liquidus_c']
-    cs, cl = cfg['pcm_cp_solid_kj_kg_k'], cfg['pcm_cp_liquid_kj_kg_k']
-    latent = cfg['pcm_latent_kj_kg']
-    cp_mix = 0.5 * (cs + cl)
-    if t <= ts:
-        return cs * (t - ts)
-    if t < tl:
-        return (cp_mix + latent / (tl - ts)) * (t - ts)
-    return cp_mix * (tl - ts) + latent + cl * (t - tl)
+def stage26_upstream_fingerprint(state, latitude: float, longitude: float, step_minutes: int) -> str:
+    """Інвалідує результати п.26–29 після зміни п.21/24/25 або геометрії.
 
-
-def stage26_pcm_temperature_from_enthalpy_c(enthalpy_kj_kg: float, cfg: dict) -> float:
-    """Обернене однозначне перетворення H_PCM -> T_PCM."""
-    h = float(enthalpy_kj_kg)
-    ts, tl = cfg['pcm_solidus_c'], cfg['pcm_liquidus_c']
-    cs, cl = cfg['pcm_cp_solid_kj_kg_k'], cfg['pcm_cp_liquid_kj_kg_k']
-    latent = cfg['pcm_latent_kj_kg']
-    cp_mix = 0.5 * (cs + cl)
-    h_liquid = cp_mix * (tl - ts) + latent
-    if h <= 0.0:
-        return ts + h / cs
-    if h < h_liquid:
-        return ts + h / (cp_mix + latent / (tl - ts))
-    return tl + (h - h_liquid) / cl
-
-
-def stage26_pcm_liquid_fraction(temperature_c: float, cfg: dict) -> float:
-    ts, tl = cfg['pcm_solidus_c'], cfg['pcm_liquidus_c']
-    return max(0.0, min(1.0, (float(temperature_c) - ts) / (tl - ts)))
-
-
-def stage26_pcm_effective_capacity_kj_k(temp_c: float, mass_kg: float, cfg: dict) -> float:
-    """Локальна dH/dT PCM для стійкого обміну між двома тепловими вузлами."""
-    if temp_c <= cfg['pcm_solidus_c']:
-        cp = cfg['pcm_cp_solid_kj_kg_k']
-    elif temp_c >= cfg['pcm_liquidus_c']:
-        cp = cfg['pcm_cp_liquid_kj_kg_k']
-    else:
-        cp = (0.5 * (cfg['pcm_cp_solid_kj_kg_k'] + cfg['pcm_cp_liquid_kj_kg_k'])
-              + cfg['pcm_latent_kj_kg'] / (cfg['pcm_liquidus_c'] - cfg['pcm_solidus_c']))
-    return max(1e-10, float(mass_kg) * cp)
-
-
-def validate_stage26_storage_configuration(cfg: dict) -> None:
-    """Перевірка фізичних обмежень, одиниць і початкових умов."""
-    positive = {
-        'Об’єм води': 'water_volume_m3',
-        'Густина води': 'water_density_kg_m3',
-        'Теплоємність води': 'water_cp_kj_kg_k',
-        'Густина PCM': 'pcm_density_kg_m3',
-        'Теплоємність твердого PCM': 'pcm_cp_solid_kj_kg_k',
-        'Теплоємність рідкого PCM': 'pcm_cp_liquid_kj_kg_k',
-        'Питома прихована теплота PCM': 'pcm_latent_kj_kg',
-    }
-    for label, field in positive.items():
-        if not (float(cfg[field]) > 0.0):
-            raise ValueError(f'{label}: потрібне додатне значення.')
-    if float(cfg['pcm_mass_kg']) < 0:
-        raise ValueError('Маса PCM не може бути від’ємною.')
-    for field in ('tank_ua_w_k', 'pcm_ua_w_k', 'collector_inlet_offset_k',
-                  'collector_min_specific_w_m2', 'max_discharge_kw',
-                  'night_support_kw'):
-        if float(cfg[field]) < 0:
-            raise ValueError(f'{field}: потрібне невід’ємне значення.')
-    if not 0 < cfg['collector_to_tank_efficiency'] <= 1:
-        raise ValueError('ККД перенесення теплоти від колектора має бути в (0;1].')
-    if not cfg['pcm_liquidus_c'] > cfg['pcm_solidus_c']:
-        raise ValueError('Температура кінця плавлення PCM має перевищувати початок.')
-    if not cfg['tank_max_temp_c'] > cfg['tank_cutoff_temp_c']:
-        raise ValueError('Максимальна температура бака має бути вищою за температуру відсічення.')
-    for field in ('water_initial_temp_c', 'pcm_initial_temp_c'):
-        if not (-20 < cfg[field] <= cfg['tank_max_temp_c'] + 1e-8):
-            raise ValueError(f'{field}: некоректна початкова температура.')
-    if cfg['recuperation_effectiveness'] not in (0, 0.5, 1):
-        raise ValueError('Підтримуються сценарії рекуперації 0, 50 або 100 %.')
-
-
-def stage26_build_input_profile(
-    corrected_heat_profile: pd.DataFrame,
-    collector_resource_profile: pd.DataFrame,
-    cfg: dict,
-) -> pd.DataFrame:
-    """Узгоджує п.24 і п.25 за однаковими часовими мітками та кроком."""
-    col = f"stage24_corrected_source_eps_{int(round(cfg['recuperation_effectiveness']*100))}_kw"
-    if col not in corrected_heat_profile.columns:
-        raise ValueError(f'У профілі п.24 немає {col}. Спочатку виконайте п.24.')
-    for col_req in ('collector_poa_global_w_m2', 'T2M'):
-        if col_req not in collector_resource_profile.columns:
-            raise ValueError(f'У профілі п.25 немає {col_req}. Спочатку виконайте п.25.')
-    if not len(corrected_heat_profile) == len(collector_resource_profile):
-        raise ValueError('Профілі п.24 та п.25 мають різну кількість інтервалів.')
-    if not corrected_heat_profile.index.equals(collector_resource_profile.index):
-        raise ValueError('Часові мітки п.24 та п.25 не збігаються. Перерахувати обидва етапи.')
-    df = pd.DataFrame(index=collector_resource_profile.index)
-    df['ambient_c'] = pd.to_numeric(collector_resource_profile['T2M'], errors='coerce')
-    df['poa_w_m2'] = pd.to_numeric(
-        collector_resource_profile['collector_poa_global_w_m2'], errors='coerce'
-    ).clip(lower=0.0)
-    df['required_drying_kw'] = pd.to_numeric(corrected_heat_profile[col], errors='coerce').clip(lower=0.0)
-    if 'operating_mode' not in corrected_heat_profile.columns:
-        raise ValueError('У п.24 відсутній operating_mode для нічного режиму.')
-    night = corrected_heat_profile['operating_mode'].eq('Нічний режим')
-    df['night_maintenance_kw'] = night.astype(float) * float(cfg['night_support_kw'])
-    df['thermal_demand_kw'] = df['required_drying_kw'] + df['night_maintenance_kw']
-    if df[['ambient_c', 'poa_w_m2', 'thermal_demand_kw']].isna().any().any():
-        raise ValueError('У п.24 або п.25 присутні NaN. Перевірте погодні та теплові часові ряди.')
-    if (df['thermal_demand_kw'] < 0).any():
-        raise ValueError('Виявлено від’ємну теплову потребу.')
-    return df
-
-
-def stage26_collector_specific_power_w_m2(
-    poa_w_m2: float, ambient_c: float, fluid_in_c: float,
-    collector_params: dict, minimum_specific_w_m2: float,
-) -> float:
-    """Характеристика п.25, але з T_i(t) і умовою ввімкнення насоса."""
-    g = max(0.0, float(poa_w_m2))
-    if g <= 0.0:
-        return 0.0
-    dt = float(fluid_in_c) - float(ambient_c)
-    q = (float(collector_params['eta0']) * g
-         - float(collector_params['a1_w_m2_k']) * dt
-         - float(collector_params['a2_w_m2_k2']) * dt * dt)
-    return max(0.0, q) if q >= float(minimum_specific_w_m2) else 0.0
-
-
-def simulate_water_pcm_storage_stage26(
-    inputs: pd.DataFrame,
-    cfg: dict,
-    collector_params: dict,
-    step_minutes: int,
-    max_substep_seconds: float = 60.0,
-) -> tuple[pd.DataFrame, dict]:
+    Використовуються тільки розрахунково значимі поля, щоб не хешувати всі
+    службові таблиці Streamlit.
     """
-    Двовузлова енергетична модель: добре перемішана вода та ізотермічний PCM-вузол.
+    import hashlib
+    digest=hashlib.sha256()
+    sources=(
+      ('stage24_corrected_heat_balance_profile',
+       ('stage24_corrected_source_eps_0_kw','stage24_corrected_source_eps_50_kw',
+        'stage24_corrected_source_eps_100_kw','operating_mode')),
+      ('stage25_collector_resource_profile',
+       ('T2M','T2MDEW','collector_poa_global_w_m2')),
+      ('heat_loss_profile',('heat_loss_ua_total_w_k',)),
+    )
+    for state_key, columns in sources:
+        frame=state[state_key]
+        actual=[col for col in columns if col in frame.columns]
+        digest.update(state_key.encode())
+        digest.update(pd.util.hash_pandas_object(frame[actual],index=True).values.tobytes())
+    digest.update(repr(sorted(state['stage25_collector_parameters'].items())).encode())
+    digest.update(repr(sorted(state['dryer_geometry'].items())).encode())
+    digest.update(repr((float(latitude),float(longitude),int(step_minutes))).encode())
+    return digest.hexdigest()
 
-    Cw dTw/dt = Qin,collector - Qload - UA_loss (Tw-Ta) - Qw_pcm
-    dHpcm/dt = Qw_pcm
-    Qw_pcm = UA_pcm (Tw - Tpcm), напівнеявна оцінка потоку.
 
-    Керування зарядом за верхньою T, розрядом за нижньою T та
-    попередньо заданою верхньою межею передавання Q до сушарки.
-    Це ще НЕ фізична модель теплообмінника етапу 28.
+def pcm_specific_enthalpy_kj_kg_stage27(temperature_c: float, cfg: dict) -> float:
+    """Ентальпійна модель PCM (ефективна теплоємність у діапазоні фазового переходу).
+
+    h(T_s)=0; нижче T_s — тверда фаза; вище T_l — рідка.
+    Параметри сценарні, їх слід замінити паспортними/експериментальними.
+    """
+    t = float(temperature_c)
+    ts, tl = float(cfg['pcm_solidus_c']), float(cfg['pcm_liquidus_c'])
+    cs, cl = float(cfg['pcm_cp_solid_kj_kg_k']), float(cfg['pcm_cp_liquid_kj_kg_k'])
+    latent = float(cfg['pcm_latent_kj_kg'])
+    c_mid = (cs+cl)/2.0
+    if t <= ts:
+        return cs*(t-ts)
+    if t < tl:
+        return (c_mid + latent/(tl-ts))*(t-ts)
+    return (c_mid*(tl-ts) + latent + cl*(t-tl))
+
+
+def pcm_temperature_from_h_stage27(enthalpy_kj_kg: float, cfg: dict) -> float:
+    ts, tl = float(cfg['pcm_solidus_c']), float(cfg['pcm_liquidus_c'])
+    cs, cl = float(cfg['pcm_cp_solid_kj_kg_k']), float(cfg['pcm_cp_liquid_kj_kg_k'])
+    latent = float(cfg['pcm_latent_kj_kg'])
+    cm = 0.5*(cs+cl)
+    h_l = cm*(tl-ts)+latent
+    h = float(enthalpy_kj_kg)
+    if h <= 0: return ts+h/cs
+    if h < h_l: return ts + h/(cm+latent/(tl-ts))
+    return tl+(h-h_l)/cl
+
+
+def pcm_effective_cp_stage27(temperature_c: float, cfg: dict) -> float:
+    t = float(temperature_c)
+    ts, tl = float(cfg['pcm_solidus_c']), float(cfg['pcm_liquidus_c'])
+    if t <= ts: return float(cfg['pcm_cp_solid_kj_kg_k'])
+    if t >= tl: return float(cfg['pcm_cp_liquid_kj_kg_k'])
+    return (0.5*(float(cfg['pcm_cp_solid_kj_kg_k']) + float(cfg['pcm_cp_liquid_kj_kg_k']))
+            + float(cfg['pcm_latent_kj_kg'])/(tl-ts))
+
+
+def stage26_prepare_load_profile(
+    heat24: pd.DataFrame,
+    collector25: pd.DataFrame,
+    heatloss21: pd.DataFrame,
+    geometry: dict,
+    recuperation_effectiveness: float,
+    night_mode: str,
+    dewpoint_extra_k: float,
+    night_margin_k: float,
+    surface_air_offset_k: float,
+    night_min_air_c: float,
+    air_changes_per_h: float,
+) -> tuple[pd.DataFrame, dict]:
+    """Часовий профіль теплової потреби з фізично оціненим нічним захистом.
+
+    Нічна температура точки роси тут оцінюється з T2MDEW NASA + ΔT сценарію,
+    а не з вимірювання RH у камері. Справжній захист вимагає датчика RH і
+    локальної температури найхолоднішої поверхні.
+    """
+    import numpy as np
+    if recuperation_effectiveness not in (0.0, 0.5, 1.0):
+        raise ValueError('У п.24 доступні сценарії рекуперації 0, 50, 100 %.')
+    if night_mode not in ('Захист від конденсації', 'Без нічного теплопідтримання'):
+        raise ValueError('Невідомий режим ночі.')
+    for item in (dewpoint_extra_k, night_margin_k, surface_air_offset_k,
+                 air_changes_per_h):
+        if item < 0: raise ValueError('Запаси температури й кратність повітрообміну мають бути невід’ємні.')
+    if not heat24.index.equals(collector25.index) or not heat24.index.equals(heatloss21.index):
+        raise ValueError('Часові індекси п.21, 24 і 25 різні. Перерахуй попередні етапи.')
+    key = f'stage24_corrected_source_eps_{int(recuperation_effectiveness*100)}_kw'
+    required = [(heat24, {key,'operating_mode'}, '24'),
+                (collector25, {'collector_poa_global_w_m2','T2M','T2MDEW'},'25'),
+                (heatloss21, {'heat_loss_ua_total_w_k'}, '21')]
+    for df, cols, name in required:
+        missing = cols-set(df.columns)
+        if missing: raise ValueError(f'У п.{name} відсутні: '+', '.join(sorted(missing)))
+    result = pd.DataFrame(index=heat24.index)
+    result['ambient_c'] = pd.to_numeric(collector25['T2M'], errors='coerce')
+    result['ambient_dewpoint_c'] = pd.to_numeric(collector25['T2MDEW'], errors='coerce')
+    result['poa_w_m2'] = pd.to_numeric(collector25['collector_poa_global_w_m2'], errors='coerce').clip(lower=0)
+    result['envelope_ua_w_k'] = pd.to_numeric(heatloss21['heat_loss_ua_total_w_k'], errors='coerce').clip(lower=0)
+    is_night = heat24['operating_mode'].eq('Нічний режим')
+    result['phase'] = 'Сушіння / теплопідтримання'
+    result['operating_mode'] = heat24['operating_mode']
+    result['required_drying_kw'] = pd.to_numeric(heat24[key], errors='coerce').clip(lower=0)
+    result.loc[is_night, 'required_drying_kw'] = 0.0
+    t_dew_scenario = result['ambient_dewpoint_c'] + float(dewpoint_extra_k)
+    t_air_required = np.maximum(float(night_min_air_c),
+        t_dew_scenario + float(night_margin_k) + float(surface_air_offset_k))
+    result['night_setpoint_c'] = t_air_required
+    result['night_dewpoint_scenario_c'] = t_dew_scenario
+    dT = (t_air_required-result['ambient_c']).clip(lower=0.0)
+    v_chamber = float(geometry['chamber_volume_m3'])
+    # c_p=1.006 кДж/(кг·К), rho≈1.2 кг/м³; кратність обміну 1/год.
+    mdot_kg_s = 1.20*v_chamber*float(air_changes_per_h)/3600.0
+    q_infiltration_kw = mdot_kg_s*1.006*dT
+    q_envelope_kw = result['envelope_ua_w_k']*dT/1000.0
+    result['night_loss_envelope_kw'] = 0.0
+    result['night_loss_air_exchange_kw'] = 0.0
+    result['night_maintenance_kw'] = 0.0
+    if night_mode == 'Захист від конденсації':
+        result.loc[is_night,'night_loss_envelope_kw'] = q_envelope_kw.loc[is_night]
+        result.loc[is_night,'night_loss_air_exchange_kw'] = q_infiltration_kw.loc[is_night]
+        result.loc[is_night,'night_maintenance_kw'] = (q_envelope_kw+q_infiltration_kw).loc[is_night]
+    result['thermal_demand_kw'] = result['required_drying_kw'] + result['night_maintenance_kw']
+    if not np.isfinite(result[['ambient_c','poa_w_m2','thermal_demand_kw','night_setpoint_c']].to_numpy(dtype=float)).all():
+        raise ValueError('У п.26 виявлено NaN/Inf. Перевір NASA і результати п.21/24/25.')
+    dt_h = (result.index[1]-result.index[0]).total_seconds()/3600.0 if len(result)>1 else 1.0/6.0
+    summary = {
+      'day_heat_kwh':float(result['required_drying_kw'].sum()*dt_h),
+      'night_heat_kwh':float(result['night_maintenance_kw'].sum()*dt_h),
+      'total_heat_kwh':float(result['thermal_demand_kw'].sum()*dt_h),
+      'peak_heat_kw':float(result['thermal_demand_kw'].max()),
+      'night_hours':float(is_night.sum()*dt_h),
+      'night_dewpoint_basis':'NASA T2MDEW + сценарний запас; НЕ виміряна точка роси у камері',
+      'night_control_limitation':'Стаціонарна оцінка; поверхневі T стінки, RH в камері, сорбція і нічна кінетика ще не спряжені',
+    }
+    return result, summary
+
+
+def stage26_build_precharge_profile(
+    process_start: pd.Timestamp,
+    precharge_days: int,
+    latitude: float, longitude: float,
+    step_minutes: int,
+    collector_params: dict,
+) -> pd.DataFrame:
+    """NASA POWER для ДІЙСНИХ попередніх діб; часові ряди не повторюються штучно."""
+    if not (0 <= precharge_days <= 7):
+        raise ValueError('Кількість діб попереднього заряду: 0–7.')
+    if precharge_days == 0: return pd.DataFrame()
+    start = process_start-pd.Timedelta(days=int(precharge_days))
+    idx = pd.date_range(start=start, end=process_start, freq=f'{int(step_minutes)}min', inclusive='left')
+    timeline = pd.DataFrame(index=idx)
+    timeline['operating_mode'] = 'Попередній заряд'
+    timeline['elapsed_hours'] = (idx-idx[0]).total_seconds()/3600.0
+    hourly, _status, _url, _meta = fetch_nasa_power(
+        float(latitude), float(longitude), start.isoformat(),
+        process_start.isoformat(), str(process_start.tz))
+    weather = build_10min_weather(hourly, timeline)
+    solar = calculate_collector_plane_irradiance_stage25(
+        weather_df=weather, latitude_deg=float(latitude), longitude_deg=float(longitude),
+        tilt_deg=float(collector_params['tilt_deg']),
+        surface_azimuth_deg=float(collector_params['azimuth_deg']),
+        ground_albedo=float(collector_params['ground_albedo']))
+    result = pd.DataFrame(index=idx)
+    result['ambient_c'] = solar['T2M']
+    result['poa_w_m2'] = solar['collector_poa_global_w_m2'].clip(lower=0)
+    result['thermal_demand_kw'] = 0.0
+    result['phase'] = 'Попередній заряд'
+    result['operating_mode'] = 'Попередній заряд'
+    if not result[['ambient_c','poa_w_m2']].notna().all().all():
+        raise ValueError('NASA не повернув повні дані для попереднього заряду.')
+    return result
+
+
+def stage27_validate_design(cfg: dict) -> None:
+    required_positive = ('water_density_kg_m3','water_cp_kj_kg_k','pcm_density_kg_m3',
+        'pcm_cp_solid_kj_kg_k','pcm_cp_liquid_kj_kg_k','pcm_latent_kj_kg',
+        'pcm_conductivity_w_m_k','pcm_plate_thickness_m','pcm_water_h_w_m2_k',
+        'insulation_conductivity_w_m_k','insulation_thickness_m','tank_aspect_h_d',
+        'water_h_w_m2_k','outside_h_w_m2_k', 'pcm_packing_fraction')
+    for k in required_positive:
+        if not float(cfg[k])>0: raise ValueError(f'{k}: потрібне додатне значення.')
+    if not float(cfg['pcm_liquidus_c'])>float(cfg['pcm_solidus_c']):
+        raise ValueError('T кінця плавлення PCM має перевищувати T початку.')
+    if not 0 < float(cfg['pcm_packing_fraction']) <= 1:
+        raise ValueError('Частка PCM у капсулах повинна бути у (0;1].')
+    if not 0 <= float(cfg['tank_freeboard_fraction']) < .3:
+        raise ValueError('Вільний об’єм бака повинен бути менше 30 %.')
+    if not 0 < float(cfg['collector_loop_eff']) <= 1:
+        raise ValueError('ККД колекторного контуру повинен бути у (0;1].')
+    if float(cfg['collector_inlet_offset_k']) < 0 or float(cfg['collector_on_w_m2']) < 0:
+        raise ValueError('Параметри керування колектором повинні бути невід’ємні.')
+    if not float(cfg['tank_max_c']) > float(cfg['drying_air_c']) + float(cfg['hx_min_approach_k']):
+        raise ValueError('Максимальна T бака повинна перевищувати T сушіння + мін. напір теплообмінника.')
+
+
+def stage27_derive_geometry_and_transfer(
+    water_volume_m3: float,
+    pcm_mass_kg: float,
+    cfg: dict,
+    peak_heat_kw: float,
+) -> dict:
+    """З geometry: Atank, UAбак, A_pcm, UAвода–PCM, UAмін HX.
+
+    Циліндричний бак H/D=const, площа всіх поверхонь; капсули PCM — плоскі пластини,
+    обидві сторони працюють на теплообмін. Спрощення не враховує 3D-мости і стратифікацію.
+    """
+    import math
+    stage27_validate_design(cfg)
+    if water_volume_m3 <= 0 or pcm_mass_kg < 0:
+        raise ValueError('Об’єм води має бути >0, а маса PCM — ≥0.')
+    module_volume = pcm_mass_kg/float(cfg['pcm_density_kg_m3'])/float(cfg['pcm_packing_fraction'])
+    gross_volume = (water_volume_m3+module_volume)/(1-float(cfg['tank_freeboard_fraction']))
+    h_by_d = float(cfg['tank_aspect_h_d'])
+    d = (4*gross_volume/(math.pi*h_by_d))**(1/3)
+    h = d*h_by_d
+    area = math.pi*d*h + math.pi*d*d/2
+    resistance_areal = (1/float(cfg['water_h_w_m2_k'])
+        + float(cfg['insulation_thickness_m'])/float(cfg['insulation_conductivity_w_m_k'])
+        + 1/float(cfg['outside_h_w_m2_k']))
+    ua_tank = area/resistance_areal + float(cfg['extra_piping_ua_w_k'])
+    volume_pcm = pcm_mass_kg/float(cfg['pcm_density_kg_m3'])
+    a_pcm = 2*volume_pcm/float(cfg['pcm_plate_thickness_m']) if pcm_mass_kg>0 else 0.0
+    r_pcm = (1/float(cfg['pcm_water_h_w_m2_k'])
+        + float(cfg['pcm_plate_thickness_m'])/(4*float(cfg['pcm_conductivity_w_m_k'])))
+    ua_pcm = a_pcm/r_pcm if pcm_mass_kg>0 else 0.0
+    t_cut = float(cfg['drying_air_c']) + float(cfg['hx_min_approach_k'])
+    ua_hx_design = (float(peak_heat_kw)*1000.0/float(cfg['hx_min_approach_k'])
+                    if peak_heat_kw>0 else 0.0)
+    bi_pcm = float(cfg['pcm_water_h_w_m2_k'])*float(cfg['pcm_plate_thickness_m'])/(2*float(cfg['pcm_conductivity_w_m_k']))
+    return dict(tank_internal_volume_m3=gross_volume, tank_diameter_m=d,
+        tank_height_m=h, tank_outer_area_m2=area, pcm_modules_volume_m3=module_volume,
+        pcm_surface_m2=a_pcm, pcm_biot=bi_pcm, tank_ua_w_k=ua_tank,
+        pcm_ua_w_k=ua_pcm, tank_cutoff_c=t_cut, hx_ua_w_k=ua_hx_design)
+
+
+def stage27_energy_per_unit_design(cfg: dict) -> tuple[float,float]:
+    """Вихід: кВт·год/м³ води, кВт·год/кг PCM в [Tcut,Tmax]."""
+    stage27_validate_design(cfg)
+    tc = float(cfg['drying_air_c']) + float(cfg['hx_min_approach_k'])
+    tm = float(cfg['tank_max_c'])
+    water_kwh_m3 = (float(cfg['water_density_kg_m3'])*float(cfg['water_cp_kj_kg_k'])
+                    *(tm-tc)/3600.0)
+    pcm_kwh_kg = (pcm_specific_enthalpy_kj_kg_stage27(tm,cfg)
+                  -pcm_specific_enthalpy_kj_kg_stage27(tc,cfg))/3600.0
+    if pcm_kwh_kg<=0: raise ValueError('У робочому діапазоні PCM не має доступної теплоти.')
+    return water_kwh_m3, pcm_kwh_kg
+
+
+def stage28_max_subarray_deficit_kwh(values) -> float:
+    """Позитивний максимум сумарного дефіциту (Kadane)."""
+    running = peak = 0.0
+    for value in values:
+        running = max(0.0, running+float(value))
+        peak = max(peak,running)
+    return peak
+
+
+def stage28_preliminary_energy_target(
+    process_input: pd.DataFrame,
+    cfg: dict,
+    collector: dict,
+    step_minutes: int,
+    reserve: float,
+    usable_fraction: float,
+) -> dict:
+    """Попередня оцінка: фіксована T середнього колектора, без ефекту заповнення бака."""
+    if reserve<1.0 or not 0<usable_fraction<=1.0:
+        raise ValueError('Коефіцієнт запасу ≥1, частка використання 0…1.')
+    area=float(collector['gross_area_m2'])
+    t_design = 0.5*(float(cfg['tank_max_c'])+float(cfg['drying_air_c'])+float(cfg['hx_min_approach_k']))
+    offer=[]
+    for _, row in process_input.iterrows():
+        q = stage28_collector_specific_w_m2(float(row['poa_w_m2']),float(row['ambient_c']),
+                    t_design+float(cfg['collector_inlet_offset_k']), collector,
+                    float(cfg['collector_on_w_m2']))
+        offer.append(q*area*float(cfg['collector_loop_eff'])/1000.0)
+    dt_h=step_minutes/60.0
+    # Без розрахунку втрат конкретного бака: вони з'являться в перевірці кожного варіанта.
+    deficit=(process_input['thermal_demand_kw'].to_numpy(dtype=float)-__import__('numpy').array(offer))*dt_h
+    peak=stage28_max_subarray_deficit_kwh(deficit)
+    return {'gross_demand_kwh':float(process_input['thermal_demand_kw'].sum()*dt_h),
+      'collector_energy_reference_kwh':float(sum(offer)*dt_h),
+      'maximum_consecutive_deficit_kwh':peak,
+      'initial_target_kwh':max(.4,peak*reserve/usable_fraction),
+      'fixed_inlet_reference_c':t_design+float(cfg['collector_inlet_offset_k']),
+      'note':'Лише початкова оцінка; потужність колектора перераховується від T бака в динамічній перевірці.'}
+
+
+def stage28_collector_specific_w_m2(g, t_a, t_i, cp, threshold):
+    dt=t_i-t_a
+    specific=(float(cp['eta0'])*max(0.0,g)-float(cp['a1_w_m2_k'])*dt
+              -float(cp['a2_w_m2_k2'])*dt*dt)
+    return max(0.0,specific) if specific>=threshold and g>0 else 0.0
+
+
+def simulate_stage29_tank(
+    combined_input: pd.DataFrame,
+    water_volume_m3: float,
+    pcm_mass_kg: float,
+    cfg: dict,
+    collector: dict,
+    step_minutes: int,
+    max_substep_s: float = 60.0,
+    measured_initial_c: float | None = None,
+) -> tuple[pd.DataFrame,dict]:
+    """Двовузлова ентальпійна модель + геометрично визначені UA + попередній заряд.
+
+    Не має довільного початкового 100 % SOC: за замовчуванням Tвода=Tpcm=Tзовн
+    на початку наданого профілю. Відомий виміряний початковий стан — явний сценарій.
+    Динамічна теплова потужність: Q_HX <= UA_HX max(Twater - Tair_dry,0).
+    UA_HX оцінюється від потрібного піку, остаточне визначення — наступний етап.
     """
     import math
     import numpy as np
-
-    validate_stage26_storage_configuration(cfg)
-    if step_minutes <= 0 or max_substep_seconds <= 0:
-        raise ValueError('Часові кроки повинні бути додатними.')
-    area = float(collector_params.get('gross_area_m2') or 0.0)
-    if area <= 0:
-        raise ValueError('Для п.26 потрібна додатна площа колектора Ag у п.25.')
-    if not 0.0 < float(collector_params['eta0']) <= 1.0:
-        raise ValueError('Некоректне η0 колектора у п.25.')
-    if float(collector_params['a1_w_m2_k']) < 0 or float(collector_params['a2_w_m2_k2']) < 0:
-        raise ValueError('Некоректні a1 або a2 колектора у п.25.')
-    if not len(inputs) or inputs[['poa_w_m2', 'ambient_c', 'thermal_demand_kw']].isna().any().any():
-        raise ValueError('Порожній або неповний часовий ряд п.26.')
-
-    dt_main_s = float(step_minutes) * 60.0
-    n_sub = int(math.ceil(dt_main_s / max_substep_seconds))
-    dt_s = dt_main_s / n_sub
-    volume_water = float(cfg['water_volume_m3'])
-    m_pcm = float(cfg['pcm_mass_kg'])
-    cw_kj_k = (volume_water * float(cfg['water_density_kg_m3'])
-               * float(cfg['water_cp_kj_kg_k']))
-    t_cut = float(cfg['tank_cutoff_temp_c'])
-    t_max = float(cfg['tank_max_temp_c'])
-    t_water = float(cfg['water_initial_temp_c'])
-    h_pcm = (stage26_pcm_specific_enthalpy_kj_kg(cfg['pcm_initial_temp_c'], cfg)
-             * m_pcm)
-    t_pcm = float(cfg['pcm_initial_temp_c']) if m_pcm > 0 else float('nan')
-    ua_pcm_kw_k = float(cfg['pcm_ua_w_k']) / 1000.0 if m_pcm > 0 else 0.0
-    ua_tank_kw_k = float(cfg['tank_ua_w_k']) / 1000.0
-    source_eff = float(cfg['collector_to_tank_efficiency'])
-    max_delivery_kw = float(cfg['max_discharge_kw'])
-    nsteps = len(inputs)
-
-    # Для SOC: теплота ВОДИ + PCM над T відсічення, нормована між
-    # повністю охолодженим і повністю зарядженим станами.
-    pcm_h_cut = stage26_pcm_specific_enthalpy_kj_kg(t_cut, cfg)
-    pcm_h_max = stage26_pcm_specific_enthalpy_kj_kg(t_max, cfg)
-    e_capacity_kwh = (
-        cw_kj_k * (t_max - t_cut)
-        + m_pcm * (pcm_h_max - pcm_h_cut)
-    ) / 3600.0
-
-    def energy_above_cut_kwh(tw: float, hpcm: float) -> float:
-        return (cw_kj_k * (tw - t_cut) + hpcm - m_pcm * pcm_h_cut) / 3600.0
-
-    start_energy = energy_above_cut_kwh(t_water, h_pcm)
-    records = []
-    energy_collector_available = 0.0
-    energy_collector_to_tank = 0.0
-    energy_demand = 0.0
-    energy_delivered = 0.0
-    energy_tank_losses = 0.0
-    max_residual_kw = 0.0
-    max_tank_temp = t_water
-
-    for _, row in inputs.iterrows():
-        ta, g, q_required = map(float, (row['ambient_c'], row['poa_w_m2'], row['thermal_demand_kw']))
-        w_start = t_water
-        pcm_start = t_pcm
-        cumulative_offer_kwh = 0.0
-        cumulative_charge_kwh = 0.0
-        cumulative_supply_kwh = 0.0
-        cumulative_loss_kwh = 0.0
-        cumulative_pcm_kwh = 0.0
-        interval_start_energy = energy_above_cut_kwh(t_water, h_pcm)
-        for _ in range(n_sub):
-            # Реальна температура на вході в колектор прив'язана до бака.
-            ti_col = t_water + float(cfg['collector_inlet_offset_k'])
-            specific = stage26_collector_specific_power_w_m2(
-                g, ta, ti_col, collector_params, cfg['collector_min_specific_w_m2']
-            )
-            offer_kw = specific * area / 1000.0 * source_eff
-            q_loss_kw = ua_tank_kw_k * (t_water - ta)  # може бути <0 (нагрів з довкілля)
-            if m_pcm > 0 and ua_pcm_kw_k > 0:
-                c_pcm_kj_k = stage26_pcm_effective_capacity_kj_k(t_pcm, m_pcm, cfg)
-                q_pcm_kw = (ua_pcm_kw_k * (t_water - t_pcm)
-                            / (1.0 + ua_pcm_kw_k * dt_s * (1.0/cw_kj_k + 1.0/c_pcm_kj_k)))
+    stage27_validate_design(cfg)
+    if not len(combined_input): raise ValueError('Порожній вхідний часовий профіль.')
+    if not {'ambient_c','poa_w_m2','thermal_demand_kw','phase'}<=set(combined_input.columns):
+        raise ValueError('Не вистачає часових параметрів, виконай п.26.')
+    if step_minutes<=0: raise ValueError('Потрібен додатний крок часу.')
+    if max_substep_s <=0: raise ValueError('Некоректний підкрок інтегрування.')
+    if not np.isfinite(combined_input[['ambient_c','poa_w_m2','thermal_demand_kw']].to_numpy(dtype=float)).all():
+        raise ValueError('У погодному/тепловому ряді є NaN або Inf.')
+    dry_mask=combined_input['phase'].ne('Попередній заряд')
+    if not dry_mask.any(): raise ValueError('У ряді немає інтервалів технологічного циклу.')
+    peak_heat=float(combined_input.loc[dry_mask,'thermal_demand_kw'].max())
+    geom=stage27_derive_geometry_and_transfer(water_volume_m3,pcm_mass_kg,cfg,peak_heat)
+    if geom['tank_internal_volume_m3'] > float(cfg['tank_volume_limit_m3'])+1e-10:
+        raise ValueError('Об’єм бака перевищує задану конструктивну межу.')
+    tmax=float(cfg['tank_max_c'])
+    tcut=geom['tank_cutoff_c']
+    init_t = (float(combined_input['ambient_c'].iloc[0]) if measured_initial_c is None
+        else float(measured_initial_c))
+    if init_t>tmax or init_t< -30:
+        raise ValueError('Початкова температура бака поза допустимим діапазоном.')
+    tw=init_t
+    hp=pcm_specific_enthalpy_kj_kg_stage27(init_t,cfg)*pcm_mass_kg
+    tp=init_t if pcm_mass_kg>0 else float('nan')
+    cw=(water_volume_m3*float(cfg['water_density_kg_m3'])*float(cfg['water_cp_kj_kg_k']))
+    if cw<=0: raise ValueError('Теплоємність води має бути > 0.')
+    ha_cut=pcm_specific_enthalpy_kj_kg_stage27(tcut,cfg)
+    enom=(cw*(tmax-tcut)+pcm_mass_kg*(pcm_specific_enthalpy_kj_kg_stage27(tmax,cfg)-ha_cut))/3600.0
+    if enom<=0: raise ValueError('Номінальна корисна енергоємність має бути >0.')
+    def e_kwh(): return (cw*(tw-tcut)+hp-pcm_mass_kg*ha_cut)/3600.0
+    start_e=e_kwh()
+    dt_total_s=step_minutes*60.0
+    count=int(math.ceil(dt_total_s/max_substep_s)); dts=dt_total_s/count
+    charge_kwh=delivered_kwh=demand_kwh=loss_kwh=curtailed_kwh=0.0
+    charge_pre_kwh=0.0
+    balance_peak=0.0
+    start_process_e=None
+    water_at_process_start=None
+    records=[]
+    for idx,row in combined_input.iterrows():
+        precharge=(row['phase']=='Попередній заряд')
+        if not precharge and start_process_e is None:
+            start_process_e=e_kwh(); water_at_process_start=tw
+        t_a=float(row['ambient_c']); g=float(row['poa_w_m2'])
+        demand=float(row['thermal_demand_kw']) if not precharge else 0.0
+        acc_ch=acc_dlv=acc_los=acc_pcm=acc_cur=0.0
+        e_start=e_kwh()
+        for _ in range(count):
+            ti=tw+float(cfg['collector_inlet_offset_k'])
+            qspec=stage28_collector_specific_w_m2(g,t_a,ti,collector,float(cfg['collector_on_w_m2']))
+            qcol=qspec*float(collector['gross_area_m2'])*float(cfg['collector_loop_eff'])/1000.0
+            qloss=geom['tank_ua_w_k']/1000.0*(tw-t_a)
+            if pcm_mass_kg>0:
+                ceff=pcm_mass_kg*pcm_effective_cp_stage27(tp,cfg)
+                ua=geom['pcm_ua_w_k']/1000.0
+                qpcm=(ua*(tw-tp)/(1+ua*dts*(1/cw+1/ceff))) if ua>0 else 0.0
             else:
-                q_pcm_kw = 0.0
-
-            # Розряд тільки за температури води вище заданого порога.
-            # Доступна для поточного підкроку теплота не може охолодити воду
-            # нижче порога відсічення. Вклад PCM враховується через q_pcm.
-            q_delivered_kw = 0.0
-            if t_water > t_cut + 1e-10 and max_delivery_kw > 0.0:
-                q_delivered_kw = min(
-                    q_required, max_delivery_kw,
-                    max(0.0, cw_kj_k * (t_water - t_cut) / dt_s
-                        + offer_kw - q_loss_kw - q_pcm_kw)
-                )
-
-            # Теплоносій не нагрівається понад T_max сонячним колектором;
-            # потужність, яку не можна прийняти, відсікається керуванням.
-            q_accept_limit_kw = max(
-                0.0,
-                cw_kj_k * max(0.0, t_max - t_water) / dt_s
-                + q_loss_kw + q_pcm_kw + q_delivered_kw
-            )
-            q_charge_kw = min(offer_kw, q_accept_limit_kw)
-            # Якщо розряд частково фінансувався попереднім offer_kw,
-            # перерахунок забезпечує жорстку нижню T після відсікання заряду.
-            if t_water > t_cut + 1e-10 and q_delivered_kw > 0.0:
-                q_delivered_kw = min(
-                    q_delivered_kw,
-                    max(0.0, cw_kj_k * (t_water - t_cut) / dt_s
-                        + q_charge_kw - q_loss_kw - q_pcm_kw)
-                )
-            else:
-                q_delivered_kw = 0.0
-
-            # Баланс в кДж: кВт × с = кДж.
-            t_water += (q_charge_kw - q_delivered_kw - q_loss_kw - q_pcm_kw) * dt_s / cw_kj_k
-            h_pcm += q_pcm_kw * dt_s
-            if m_pcm > 0:
-                t_pcm = stage26_pcm_temperature_from_enthalpy_c(h_pcm / m_pcm, cfg)
-            cumulative_offer_kwh += offer_kw * dt_s / 3600.0
-            cumulative_charge_kwh += q_charge_kw * dt_s / 3600.0
-            cumulative_supply_kwh += q_delivered_kw * dt_s / 3600.0
-            cumulative_loss_kwh += q_loss_kw * dt_s / 3600.0
-            cumulative_pcm_kwh += q_pcm_kw * dt_s / 3600.0
-            max_tank_temp = max(max_tank_temp, t_water)
-
-        required_kwh = q_required * dt_main_s / 3600.0
-        interval_end_energy = energy_above_cut_kwh(t_water, h_pcm)
-        residual_kw = (
-            (interval_end_energy - interval_start_energy)
-            - (cumulative_charge_kwh - cumulative_supply_kwh - cumulative_loss_kwh)
-        ) * 3600.0 / dt_main_s
-        max_residual_kw = max(max_residual_kw, abs(residual_kw))
-        energy_collector_available += cumulative_offer_kwh
-        energy_collector_to_tank += cumulative_charge_kwh
-        energy_delivered += cumulative_supply_kwh
-        energy_demand += required_kwh
-        energy_tank_losses += cumulative_loss_kwh
-
-        records.append({
-            'stage26_water_start_temp_c': w_start,
-            'stage26_water_temp_c': t_water,
-            'stage26_pcm_start_temp_c': pcm_start,
-            'stage26_pcm_temp_c': t_pcm,
-            'stage26_pcm_liquid_fraction': stage26_pcm_liquid_fraction(t_pcm, cfg) if m_pcm > 0 else 0.0,
-            'stage26_soc_pct': 100.0 * float(np.clip(interval_end_energy / e_capacity_kwh, 0.0, 1.0)),
-            'stage26_energy_above_cut_kwh': interval_end_energy,
-            'stage26_tank_capacity_nominal_kwh': e_capacity_kwh,
-            'stage26_collector_available_kw': cumulative_offer_kwh * 3600.0 / dt_main_s,
-            'stage26_collector_to_tank_kw': cumulative_charge_kwh * 3600.0 / dt_main_s,
-            'stage26_collector_curtailed_kw': (cumulative_offer_kwh - cumulative_charge_kwh) * 3600.0 / dt_main_s,
-            'stage26_thermal_demand_kw': q_required,
-            'stage26_delivered_kw': cumulative_supply_kwh * 3600.0 / dt_main_s,
-            'stage26_uncovered_kw': max(0.0, (required_kwh - cumulative_supply_kwh) * 3600.0 / dt_main_s),
-            'stage26_tank_losses_kw': cumulative_loss_kwh * 3600.0 / dt_main_s,
-            'stage26_pcm_exchange_kw': cumulative_pcm_kwh * 3600.0 / dt_main_s,
-            'stage26_energy_balance_residual_kw': residual_kw,
+                qpcm=0.0
+            # Обмеження теплообмінника за температурним напором, кВт.
+            qhx_max=(geom['hx_ua_w_k']/1000.0*max(0.0,tw-float(cfg['drying_air_c'])))
+            qdeliver=0.0
+            if tw>tcut+1e-9 and not precharge:
+                qdeliver=min(demand,qhx_max,
+                    max(0.0,cw*(tw-tcut)/dts+qcol-qloss-qpcm))
+            # Прийнятна потужність колектора з умови Tmax.
+            qaccept=max(0.0,cw*max(0.0,tmax-tw)/dts+qloss+qpcm+qdeliver)
+            qcharge=min(qcol,qaccept)
+            if qdeliver>0:
+                qdeliver=min(qdeliver,max(0.0,cw*max(0.0,tw-tcut)/dts+qcharge-qloss-qpcm))
+            tw+=(qcharge-qdeliver-qloss-qpcm)*dts/cw
+            hp+=qpcm*dts
+            if pcm_mass_kg>0: tp=pcm_temperature_from_h_stage27(hp/pcm_mass_kg,cfg)
+            acc_ch+=qcharge*dts/3600.0
+            acc_dlv+=qdeliver*dts/3600.0
+            acc_los+=qloss*dts/3600.0
+            acc_pcm+=qpcm*dts/3600.0
+            acc_cur+=(qcol-qcharge)*dts/3600.0
+        e_end=e_kwh()
+        residual=e_end-e_start-acc_ch+acc_dlv+acc_los
+        balance_peak=max(balance_peak,abs(residual))
+        charge_kwh+=acc_ch
+        loss_kwh+=acc_los
+        curtailed_kwh+=acc_cur
+        if precharge: charge_pre_kwh+=acc_ch
+        else:
+            delivered_kwh+=acc_dlv
+            demand_kwh+=demand*dt_total_s/3600.0
+        records.append({'stage29_phase':row['phase'],
+            'stage29_water_temp_c':tw,'stage29_pcm_temp_c':tp,
+            'stage29_pcm_liquid_pct':100*max(0.,min(1.,(tp-float(cfg['pcm_solidus_c']))/(float(cfg['pcm_liquidus_c'])-float(cfg['pcm_solidus_c'])))) if pcm_mass_kg>0 else 0,
+            'stage29_soc_pct':100*float(np.clip(e_end/enom,0.,1.)),
+            'stage29_energy_above_cut_kwh':e_end,
+            'stage29_collector_charge_kw':acc_ch*3600/dt_total_s,
+            'stage29_to_dryer_kw':acc_dlv*3600/dt_total_s,
+            'stage29_demand_kw':demand,
+            'stage29_deficit_kw':max(0.,demand-acc_dlv*3600/dt_total_s),
+            'stage29_tank_loss_kw':acc_los*3600/dt_total_s,
+            'stage29_pcm_transfer_kw':acc_pcm*3600/dt_total_s,
+            'stage29_solar_curtailed_kw':acc_cur*3600/dt_total_s,
+            'stage29_balance_residual_kwh':residual,
         })
-
-    df = inputs.copy()
-    diagnostic = pd.DataFrame(records, index=inputs.index)
-    df = pd.concat([df, diagnostic], axis=1)
-    final_energy = energy_above_cut_kwh(t_water, h_pcm)
-    summary = {
-        'storage_capacity_kwh': e_capacity_kwh,
-        'water_mass_kg': volume_water * cfg['water_density_kg_m3'],
-        'pcm_mass_kg': m_pcm,
-        'initial_soc_pct': 100.0 * float(np.clip(start_energy / e_capacity_kwh, 0.0, 1.0)),
-        'final_soc_pct': 100.0 * float(np.clip(final_energy / e_capacity_kwh, 0.0, 1.0)),
-        'minimum_soc_pct': float(df['stage26_soc_pct'].min()),
-        'initial_energy_kwh': start_energy,
-        'final_energy_kwh': final_energy,
-        'required_energy_kwh': energy_demand,
-        'delivered_energy_kwh': energy_delivered,
-        'unmet_energy_kwh': max(0.0, energy_demand - energy_delivered),
-        'coverage_pct': 100.0 if energy_demand < 1e-10 else 100.0*energy_delivered/energy_demand,
-        'collector_potential_to_tank_kwh': energy_collector_available,
-        'collector_to_tank_kwh': energy_collector_to_tank,
-        'solar_curtailed_kwh': energy_collector_available - energy_collector_to_tank,
-        'tank_losses_net_kwh': energy_tank_losses,
-        'tank_max_temp_reached_c': max_tank_temp,
-        'pcm_final_liquid_fraction': stage26_pcm_liquid_fraction(t_pcm, cfg) if m_pcm > 0 else 0.0,
-        'max_energy_balance_residual_kw': max_residual_kw,
-        'energy_balance_residual_kwh': (
-            final_energy - start_energy
-            - energy_collector_to_tank + energy_delivered + energy_tank_losses
-        ),
-        'discharge_below_cutoff': bool((df['stage26_water_temp_c'] < t_cut - 1e-7).any()),
-        'has_unmet_load': bool(energy_demand-energy_delivered > 1e-5),
-    }
-    return df, summary
+    profile=pd.concat([combined_input.copy(),pd.DataFrame(records,index=combined_input.index)],axis=1)
+    main=profile.loc[dry_mask]
+    if start_process_e is None: start_process_e=start_e
+    if water_at_process_start is None: water_at_process_start=init_t
+    result=dict(geom)
+    result.update(water_volume_m3=float(water_volume_m3),pcm_mass_kg=float(pcm_mass_kg),
+        tank_capacity_kwh=float(enom),initial_temp_c=init_t,
+        drying_start_water_temp_c=float(water_at_process_start),
+        soc_at_drying_start_pct=100*float(np.clip(start_process_e/enom,0.,1.)),
+        initial_energy_above_cut_kwh=float(start_e),
+        energy_at_drying_start_above_cut_kwh=float(start_process_e),
+        solar_precharge_kwh=charge_pre_kwh,total_collector_charge_kwh=charge_kwh,
+        solar_curtailed_kwh=curtailed_kwh,
+        heat_required_kwh=demand_kwh,heat_delivered_kwh=delivered_kwh,
+        heat_shortfall_kwh=max(0.,demand_kwh-delivered_kwh),
+        heat_coverage_pct=100.0 if demand_kwh<1e-9 else 100*delivered_kwh/demand_kwh,
+        peak_uncovered_kw=float(main['stage29_deficit_kw'].max()),
+        min_soc_pct=float(main['stage29_soc_pct'].min()),
+        final_water_c=tw,final_pcm_c=tp,final_energy_above_cut_kwh=e_kwh(),
+        energy_balance_residual_kwh=e_kwh()-start_e-charge_kwh+delivered_kwh+loss_kwh,
+        max_step_balance_residual_kwh=balance_peak,
+        pcm_lumped_validity_warning=bool(geom['pcm_biot']>0.1),
+        # Запас на старті НЕ прирівнюється до безкоштовного енергопостачання.
+        initial_energy_is_input=measured_initial_c is not None,
+    )
+    return profile,result
 
 
-def stage27_maximum_consecutive_deficit_kwh(net_deficit_kwh: pd.Series) -> float:
-    """Максимальний сумарний дефіцит за будь-який неперервний інтервал."""
-    maximum = running = 0.0
-    for v in net_deficit_kwh:
-        running = max(0.0, running + float(v))
-        maximum = max(maximum, running)
-    return maximum
-
-
-def size_water_pcm_storage_stage27(
-    inputs: pd.DataFrame,
-    base_cfg: dict,
-    collector_params: dict,
+def stage28_auto_size_storage(
+    process_input: pd.DataFrame,
+    precharge_input: pd.DataFrame,
+    cfg: dict,
+    collector: dict,
     step_minutes: int,
-    safety_factor: float = 1.30,
-    utilization_factor: float = 0.90,
-    preferred_pcm_energy_share: float = 0.4,
-    pcm_module_material_fraction: float = 0.80,
-    design_collector_inlet_temp_c: float = 55.0,
-    min_water_volume_m3: float = 0.06,
-    maximum_storage_volume_m3: float = 8.0,
-) -> tuple[pd.DataFrame, dict, pd.DataFrame]:
-    """
-    П.27: спершу оцінка потрібної E за найбільшим неперервним дефіцитом,
-    далі фізична перевірка варіантів двовузловою моделлю п.26.
-
-    Теплове забезпечення перевіряється за ПОЧАТКОВО ПОВНІСТЮ ЗАРЯДЖЕНОГО
-    накопичувача, що є окремою граничною умовою, а не прогнозом стартового SOC.
-    """
-    import math
-    validate_stage26_storage_configuration(base_cfg)
-    if not 1.0 <= safety_factor <= 5.0:
-        raise ValueError('Коефіцієнт запасу має бути в межах 1...5.')
-    if not 0 < utilization_factor <= 1:
-        raise ValueError('Коефіцієнт використання енергоємності — в (0;1].')
-    if not 0 <= preferred_pcm_energy_share <= 0.95:
-        raise ValueError('Частка енергоємності PCM — у межах 0...0,95.')
-    if not 0 < pcm_module_material_fraction <= 1:
-        raise ValueError('Об’ємна частка PCM у модулі — в (0;1].')
-    if not 0 < min_water_volume_m3 < maximum_storage_volume_m3:
-        raise ValueError('Некоректні межі об’єму акумулятора.')
-    tmin, tmax = base_cfg['tank_cutoff_temp_c'], base_cfg['tank_max_temp_c']
-    delta_t = tmax - tmin
-    delta_h_pcm = (stage26_pcm_specific_enthalpy_kj_kg(tmax, base_cfg)
-                   - stage26_pcm_specific_enthalpy_kj_kg(tmin, base_cfg))
-    if delta_h_pcm <= 0.0:
-        raise ValueError('PCM не має корисного ентальпійного діапазону між Tmin і Tmax.')
-    dt_h = step_minutes / 60.0
-    area = float(collector_params.get('gross_area_m2') or 0.0)
-    if area <= 0:
-        raise ValueError('Перед підбором заповніть Ag колектора на п.25.')
-
-    # Умовний потенціал колектора при єдиній опорній T; для оцінки дефіциту.
-    fixed_offer = pd.Series([
-        stage26_collector_specific_power_w_m2(
-            row['poa_w_m2'], row['ambient_c'], design_collector_inlet_temp_c,
-            collector_params, base_cfg['collector_min_specific_w_m2']) * area / 1000.0
-        * base_cfg['collector_to_tank_efficiency']
-        for _, row in inputs.iterrows()
-    ], index=inputs.index)
-    mean_tank = 0.5*(tmin + tmax)
-    approx_loss_kw = (base_cfg['tank_ua_w_k']/1000.0
-                      * (mean_tank - inputs['ambient_c']))
-    net_deficit_kwh = (inputs['thermal_demand_kw'] + approx_loss_kw - fixed_offer) * dt_h
-    base_required_kwh = stage27_maximum_consecutive_deficit_kwh(net_deficit_kwh)
-    design_energy_kwh = max(0.0, base_required_kwh * safety_factor/utilization_factor)
-
-    # Дослідження часток енергоємності PCM, включно з контрольною системою без PCM.
-    shares = sorted(set([0.0, round(float(preferred_pcm_energy_share), 4), 0.2, 0.4, 0.6]))
-    share_rows = []
-    chosen_candidates = []
-    for share in shares:
-        best = None
-        # Достатню ємність перевіряємо не формулою, а динамічним розрахунком.
-        # При нестачі збільшуємо номінальну енергоємність у 1,5 раза.
-        factor = 1.0
-        for _ in range(13):
-            e_nom = max(0.5, design_energy_kwh * factor)
-            e_pcm = e_nom * share
-            e_water = e_nom * (1.0 - share)
-            volume_water = max(
-                min_water_volume_m3,
-                e_water * 3600.0 /
-                (base_cfg['water_density_kg_m3'] * base_cfg['water_cp_kj_kg_k'] * delta_t)
-            )
-            mass_pcm = max(0.0, e_pcm * 3600.0 / delta_h_pcm)
-            volume_pcm_modules = (mass_pcm / base_cfg['pcm_density_kg_m3']
-                                  / pcm_module_material_fraction)
-            total_volume = volume_water + volume_pcm_modules
-            if total_volume > maximum_storage_volume_m3:
+    safety_factor: float=1.25,
+    utilization_factor: float=0.90,
+    pcm_shares: tuple=(0.0,0.2,0.4,0.6,0.8),
+) -> tuple[pd.DataFrame,dict,pd.DataFrame]:
+    """Автоматичний підбір Vвода, mPCM із перевіркою реального (не повного!) SOC0."""
+    import numpy as np
+    stage27_validate_design(cfg)
+    if not 1 <= safety_factor<=5: raise ValueError('Коефіцієнт запасу: 1–5.')
+    if not .1<=utilization_factor<=1: raise ValueError('Коеф. використання: 0.1–1.')
+    if not 0<float(cfg['water_volume_min_m3'])<float(cfg['tank_volume_limit_m3']):
+        raise ValueError('Некоректні граничні об’єми бака.')
+    if float(collector.get('gross_area_m2') or 0)<=0: raise ValueError('У п.25 не задано Ag.')
+    if not precharge_input.empty and precharge_input.index[-1]>=process_input.index[0]:
+        raise ValueError('Період попереднього заряду має завершитися до технологічного циклу.')
+    combined=(pd.concat([precharge_input,process_input]) if not precharge_input.empty
+              else process_input.copy())
+    if not combined.index.is_monotonic_increasing or combined.index.has_duplicates:
+        raise ValueError('Часовий ряд містить повторні або неупорядковані інтервали.')
+    preliminary=stage28_preliminary_energy_target(process_input,cfg,collector,
+        step_minutes,safety_factor,utilization_factor)
+    ew,ep=stage27_energy_per_unit_design(cfg)
+    target=preliminary['initial_target_kwh']
+    rows=[]; qualified=[]
+    for share in pcm_shares:
+        share=float(share)
+        if not 0<=share<1: raise ValueError('Частка PCM має бути в [0,1).')
+        best=None
+        for factor in (1.0,1.25,1.6,2.1,2.8,3.7,5.0,7.0,10.0):
+            capacity=target*factor
+            volume=max(float(cfg['water_volume_min_m3']),capacity*(1-share)/ew)
+            mass=capacity*share/ep
+            geometry=stage27_derive_geometry_and_transfer(volume,mass,cfg,
+                float(process_input['thermal_demand_kw'].max()))
+            if geometry['tank_internal_volume_m3']>float(cfg['tank_volume_limit_m3']):
                 break
-            cfg_test = dict(base_cfg)
-            cfg_test.update({
-                'water_volume_m3': volume_water,
-                'pcm_mass_kg': mass_pcm,
-                'water_initial_temp_c': tmax,
-                'pcm_initial_temp_c': tmax,
-            })
-            _, summary_test = simulate_water_pcm_storage_stage26(
-                inputs, cfg_test, collector_params, step_minutes, max_substep_seconds=60.0
-            )
-            best = (cfg_test, summary_test, volume_pcm_modules, total_volume, factor)
-            if summary_test['unmet_energy_kwh'] <= max(1e-4, summary_test['required_energy_kwh'] * 1e-5):
-                break
-            factor *= 1.5
-
+            test_profile,sm=simulate_stage29_tank(combined,volume,mass,cfg,collector,step_minutes)
+            feasible=sm['heat_shortfall_kwh']<=float(cfg['acceptable_unmet_fraction'])*max(1e-8,sm['heat_required_kwh'])
+            best=(volume,mass,sm,test_profile,feasible)
+            if feasible: break
         if best is None:
-            share_rows.append({
-                'pcm_energy_share_pct': share*100.0,
-                'water_volume_m3': float('nan'),
-                'pcm_mass_kg': float('nan'),
-                'pcm_modules_volume_m3': float('nan'),
-                'total_tank_internal_volume_m3': float('nan'),
-                'nominal_thermal_capacity_kwh': float('nan'),
-                'heat_coverage_pct': float('nan'),
-                'unmet_heat_kwh': float('nan'),
-                'meets_full_coverage': False,
-                'status': 'Вихід за обмеження допустимого об’єму',
-            })
+            rows.append(dict(pcm_energy_share_pct=share*100,water_volume_m3=float('nan'),
+                pcm_mass_kg=float('nan'),tank_internal_volume_m3=float('nan'),
+                nominal_capacity_kwh=float('nan'),heat_shortfall_kwh=float('nan'),
+                coverage_pct=float('nan'),solar_precharge_kwh=float('nan'),
+                feasible=False,status='Перевищено межу об’єму'))
             continue
-        candidate_cfg, candidate_summary, pcm_modules_m3, full_volume, factor = best
-        valid = (candidate_summary['unmet_energy_kwh']
-                 <= max(1e-4, candidate_summary['required_energy_kwh']*1e-5))
-        share_rows.append({
-            'pcm_energy_share_pct': share*100.0,
-            'water_volume_m3': candidate_cfg['water_volume_m3'],
-            'pcm_mass_kg': candidate_cfg['pcm_mass_kg'],
-            'pcm_modules_volume_m3': pcm_modules_m3,
-            'total_tank_internal_volume_m3': full_volume,
-            'nominal_thermal_capacity_kwh': candidate_summary['storage_capacity_kwh'],
-            'heat_coverage_pct': candidate_summary['coverage_pct'],
-            'unmet_heat_kwh': candidate_summary['unmet_energy_kwh'],
-            'meets_full_coverage': bool(valid),
-            'status': 'Покрито попит' if valid else 'Дефіцит, збільшення об’єму обмежене',
-        })
-        # Без-PCM конфігурація — лише контрольний варіант.
-        # Рекомендація повинна відповідати заявленій архітектурі «вода + PCM».
-        if valid and share > 0.0 and candidate_cfg['pcm_mass_kg'] > 0:
-            chosen_candidates.append((full_volume, candidate_cfg, candidate_summary, share))
-    results = pd.DataFrame(share_rows)
-    overall = {
-        'maximum_consecutive_deficit_kwh': base_required_kwh,
-        'minimum_nominal_energy_target_kwh': design_energy_kwh,
-        'chosen_option_feasible': bool(chosen_candidates),
-        'recommended_configuration': None,
-        'recommended_performance': None,
-        'recommended_pcm_energy_share_pct': float('nan'),
-        'recommended_total_tank_volume_m3': float('nan'),
-        'design_note': (
-            'Номінальна енергоємність і початковий стан розраховані за припущенням '
-            'Twater(0)=Tpcm(0)=Tmax. Підбір не враховує ціни, витрату і '
-            'термічний опір конкретного PCM-модуля, дійсну характеристику '
-            'теплообмінника п.28, обмеження насоса та повну спряженість із п.15.'
-        ),
-    }
-    recommended_profile = pd.DataFrame()
-    if chosen_candidates:
-        _, recommended_cfg, recommended_summary, recommended_share = min(
-            chosen_candidates, key=lambda candidate: candidate[0]
-        )
-        recommended_profile, verified_summary = simulate_water_pcm_storage_stage26(
-            inputs, recommended_cfg, collector_params, step_minutes
-        )
-        overall.update({
-            'recommended_configuration': recommended_cfg,
-            'recommended_performance': verified_summary,
-            'recommended_pcm_energy_share_pct': recommended_share*100.0,
-            'recommended_total_tank_volume_m3': (
-                recommended_cfg['water_volume_m3']
-                + recommended_cfg['pcm_mass_kg']/base_cfg['pcm_density_kg_m3']
-                / pcm_module_material_fraction
-            ),
-        })
-    return results, overall, recommended_profile
+        volume,mass,sm,prof,feasible=best
+        rows.append(dict(pcm_energy_share_pct=share*100,water_volume_m3=volume,
+            pcm_mass_kg=mass,tank_internal_volume_m3=sm['tank_internal_volume_m3'],
+            nominal_capacity_kwh=sm['tank_capacity_kwh'],heat_shortfall_kwh=sm['heat_shortfall_kwh'],
+            coverage_pct=sm['heat_coverage_pct'],solar_precharge_kwh=sm['solar_precharge_kwh'],
+            feasible=feasible,status=('Покрито в межах допуску' if feasible else 'Дефіцит за вхідних обмежень')))
+        if share>0 and mass>0 and feasible:
+            qualified.append((sm['tank_internal_volume_m3'],volume,mass,sm,prof,share))
+    table=pd.DataFrame(rows)
+    result=dict(preliminary)
+    result.update(variant_count=len(rows),found=bool(qualified),
+        recommended=None, recommended_profile=pd.DataFrame(),
+        precharge_hours=len(precharge_input)*step_minutes/60.0,
+        initial_state_basis=('Зовнішня температура на початку попереднього заряду'
+                             if len(precharge_input) else 'Зовнішня температура на початку сушіння'),
+        constraints_note=('Без додаткового попереднього заряду модель може не знайти жодної'
+            ' конфігурації: об’єм сам по собі не створює початкової теплоти.'),
+    )
+    chosen_profile=pd.DataFrame()
+    if qualified:
+        _,vv,mm,summary,chosen_profile,share=min(qualified,key=lambda x:x[0])
+        result.update(recommended=dict(summary,pcm_energy_share_pct=share*100),
+            recommended_pcm_energy_share_pct=share*100,
+            recommended_total_tank_volume_m3=summary['tank_internal_volume_m3'])
+    return table,result,chosen_profile
 
 
 
@@ -8242,10 +8258,10 @@ st.set_page_config(
 
 st.title("Модель комплексної сонячної сушарки")
 st.caption(
-    "Етапи 1–27: вихідні дані, масовий баланс, режими, "
+    "Етапи 1–29: вихідні дані, масовий баланс, режими, "
     "погодні дані, психрометрія, геометрія, кінетика Page, "
     "рівноважна вологість, тепло- і масообмін сушильної камери, "
-    "сонячний колектор і тепловий акумулятор вода + PCM."
+    "сонячний колектор, нічна теплова потреба, підбір і перевірка акумулятора вода + PCM."
 )
 
 try:
@@ -8255,7 +8271,7 @@ except Exception as exc:
     st.error(str(exc))
     st.stop()
 
-tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector, tab_heat_storage, tab_storage_sizing = st.tabs(
+tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector, tab_storage_load, tab_storage_material, tab_storage_sizing, tab_storage_verification = st.tabs(
     [
         "1. Продукт",
         "2. Тривалість і режими",
@@ -8277,8 +8293,10 @@ tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, t
         "18. Зведений тепловий баланс",
         "19. Динаміка продукту і конструкції",
         "20. Сонячний колектор",
-        "21. Тепловий акумулятор",
-        "22. Підбір акумулятора",
+        "21. Нічна потреба й передзаряд",
+        "22. PCM і конструкція",
+        "23. Автопідбір акумулятора",
+        "24. Динамічна перевірка",
     ]
 )
 
@@ -14971,7 +14989,7 @@ with tab_solar_collector:
                         format="%.2f",
                         help=(
                             "Розрахункова температура теплоносія на вході. "
-                            "На етапі 26 вона буде замінена на Ti(t) з моделі теплового акумулятора."
+                            "На етапі 29 її буде замінено на Ti(t), пов’язану з температурою бака."
                         ),
                     ),
                     "source_note": st.column_config.TextColumn(
@@ -15388,7 +15406,7 @@ with tab_solar_collector:
 
                             st.warning(
                                 "Ti,ref використовується лише як розрахунковий "
-                                "сценарій етапу 25. На етапі 26 температура "
+                                "сценарій етапу 25. На етапі 29 температура "
                                 "теплоносія на вході Ti(t) повинна надходити "
                                 "з нестаціонарної моделі теплового акумулятора. "
                                 "Поправка IAM на кут падіння поки не враховується, "
@@ -15426,413 +15444,380 @@ with tab_solar_collector:
 
 
 # ---------------------------------------------------------------------
-# 21. НЕСТАЦІОНАРНИЙ ТЕПЛОВИЙ АКУМУЛЯТОР — ЕТАП 26
+# 21. ЕТАП 26 — ПОТРЕБА ТЕПЛОТИ І ПОПЕРЕДНІЙ ЗАРЯД
 # ---------------------------------------------------------------------
-with tab_heat_storage:
-    st.subheader('Етап 26. Нестаціонарна модель теплового акумулятора «вода + PCM»')
-    st.caption(
-        'Вода — добре перемішаний тепловий вузол; PCM — окремий вузол з явною '
-        'і прихованою теплотою. Колектор п.25 перераховується за Tᵢ(t) від бака. '
-        'Теплове навантаження отримуємо з уточненого балансу п.24.'
-    )
-    st.markdown('**Формула 26.1 — баланс енергії води**')
-    st.latex(r'C_w\frac{dT_w}{dt}=\dot Q_{\mathrm{col\to tank}}-\dot Q_{\mathrm{to\ dryer}}'
-             r'-UA_{\mathrm{tank}}(T_w-T_a)-\dot Q_{w\to pcm}')
-    st.markdown('**Формула 26.2 — накопичення ентальпії PCM**')
-    st.latex(r'm_{pcm}\frac{dh_{pcm}}{dt}=\dot Q_{w\to pcm},\qquad'
-             r'\dot Q_{w\to pcm}=UA_{pcm}(T_w-T_{pcm})')
-    st.markdown('**Формула 26.3 — частка рідкої фази та ефективна енергоємність**')
-    st.latex(r'f_l=\operatorname{clip}\!\left(\frac{T_{pcm}-T_s}{T_l-T_s},0,1\right),'
-             r'\quad E_{nom}=\frac{m_wc_w(T_{max}-T_{cut})'
-             r'+m_{pcm}[h_{pcm}(T_{max})-h_{pcm}(T_{cut})]}{3600}')
-    st.caption('Cw — кДж/К; Q̇ — кВт; UA — Вт/К; температура — °C; '
-               'hPCM — кДж/кг; Enom — кВт·год. '
-               'Від’ємний тепловий потік через бак можливий за Ta > Tw. '
-               'Розрахунок виконується внутрішніми підкроками до 60 с.')
-    st.info('Коефіцієнти PCM й теплообміну нижче — **сценарні**, а не паспортні. '
-            'Значення мають бути замінені параметрами реального матеріалу та модулів. '
-            'Реальна характеристика теплообмінника «бак → повітря» '
-            'буде визначена на етапі 28; тут діє задана верхня межа його потужності.')
-
-    default26 = {
-        'water_volume_m3': 0.30,
-        'water_density_kg_m3': 997.0,
-        'water_cp_kj_kg_k': 4.186,
-        'pcm_mass_kg': 80.0,
-        'pcm_density_kg_m3': 850.0,
-        'pcm_solidus_c': 50.0,
-        'pcm_liquidus_c': 56.0,
-        'pcm_latent_kj_kg': 180.0,
-        'pcm_cp_solid_kj_kg_k': 2.0,
-        'pcm_cp_liquid_kj_kg_k': 2.2,
-        'pcm_ua_w_k': 30.0,
-        'tank_ua_w_k': 3.0,
-        'tank_cutoff_temp_c': 45.0,
-        'tank_max_temp_c': 75.0,
-        'water_initial_temp_c': 65.0,
-        'pcm_initial_temp_c': 55.0,
-        'collector_to_tank_efficiency': 0.90,
-        'collector_inlet_offset_k': 2.0,
-        'collector_min_specific_w_m2': 40.0,
-        'max_discharge_kw': 15.0,
-        'recuperation_effectiveness': 0.5,
-        'night_support_kw': 0.0,
-    }
-    previous26 = dict(default26)
-    previous26.update(st.session_state.get('stage26_saved_settings', {}))
-
-    with st.form('stage26_storage_parameters_form', clear_on_submit=False):
-        st.markdown('#### A. Вода і PCM')
-        a, b, c = st.columns(3)
-        with a:
-            v_water26 = st.number_input('Об’єм води, м³', min_value=0.001,
-                value=float(previous26['water_volume_m3']), step=0.05, format='%.3f', key='s26_v_water')
-            rho_water26 = st.number_input('Густина води, кг/м³', min_value=1.0,
-                value=float(previous26['water_density_kg_m3']), step=1.0, key='s26_rho_water')
-            cp_water26 = st.number_input('cp води, кДж/(кг·К)', min_value=0.01,
-                value=float(previous26['water_cp_kj_kg_k']), step=0.01, format='%.3f', key='s26_cp_water')
-            m_pcm26 = st.number_input('Маса PCM, кг', min_value=0.0,
-                value=float(previous26['pcm_mass_kg']), step=10.0, key='s26_m_pcm')
-        with b:
-            rho_pcm26 = st.number_input('Густина PCM, кг/м³', min_value=1.0,
-                value=float(previous26['pcm_density_kg_m3']), step=10.0, key='s26_rho_pcm')
-            ts_pcm26 = st.number_input('T початку плавлення PCM, °C',
-                value=float(previous26['pcm_solidus_c']), step=1.0, key='s26_t_s')
-            tl_pcm26 = st.number_input('T кінця плавлення PCM, °C',
-                value=float(previous26['pcm_liquidus_c']), step=1.0, key='s26_t_l')
-            latent_pcm26 = st.number_input('Прихована теплота PCM, кДж/кг', min_value=0.1,
-                value=float(previous26['pcm_latent_kj_kg']), step=10.0, key='s26_latent')
-        with c:
-            cp_s_pcm26 = st.number_input('cp твердого PCM, кДж/(кг·К)', min_value=0.01,
-                value=float(previous26['pcm_cp_solid_kj_kg_k']), step=0.1, key='s26_cp_s')
-            cp_l_pcm26 = st.number_input('cp рідкого PCM, кДж/(кг·К)', min_value=0.01,
-                value=float(previous26['pcm_cp_liquid_kj_kg_k']), step=0.1, key='s26_cp_l')
-            ua_pcm26 = st.number_input('UA вода–PCM, Вт/К', min_value=0.0,
-                value=float(previous26['pcm_ua_w_k']), step=5.0, key='s26_ua_pcm')
-            ua_tank26 = st.number_input('UA втрат бака, Вт/К', min_value=0.0,
-                value=float(previous26['tank_ua_w_k']), step=1.0, key='s26_ua_tank')
-        st.markdown('#### B. Температурні умови, контур колектора й теплове навантаження')
-        d, e, f = st.columns(3)
-        with d:
-            t_cut26 = st.number_input('Температура припинення віддачі теплоти, °C',
-                value=float(previous26['tank_cutoff_temp_c']), step=1.0, key='s26_tcut')
-            t_max26 = st.number_input('Макс. T бака, °C',
-                value=float(previous26['tank_max_temp_c']), step=1.0, key='s26_tmax')
-            tw0_26 = st.number_input('Початкова T води, °C',
-                value=float(previous26['water_initial_temp_c']), step=1.0, key='s26_tw0')
-            tp0_26 = st.number_input('Початкова T PCM, °C',
-                value=float(previous26['pcm_initial_temp_c']), step=1.0, key='s26_tp0')
-        with e:
-            eta_loop26 = st.number_input('ККД перенесення колектор → бак',
-                min_value=0.01, max_value=1.0,
-                value=float(previous26['collector_to_tank_efficiency']), step=0.01,
-                format='%.2f', key='s26_eta_loop')
-            t_offset26 = st.number_input('T входу колектора − T бака, К',
-                min_value=0.0, value=float(previous26['collector_inlet_offset_k']),
-                step=0.5, key='s26_col_offset')
-            q_on26 = st.number_input('Поріг увімкнення колектора, Вт/м²',
-                min_value=0.0, value=float(previous26['collector_min_specific_w_m2']),
-                step=10.0, key='s26_q_on')
-        with f:
-            qmax_out26 = st.number_input('Умовна максимальна віддача в сушарку, кВт',
-                min_value=0.0, value=float(previous26['max_discharge_kw']),
-                step=1.0, key='s26_max_out')
-            recup_opts26 = {'Без рекуперації (0 %)': 0.0,
-                            'Рекуперація 50 %': 0.5,
-                            'Рекуперація 100 % (теоретична межа)': 1.0}
-            recup_label26 = st.selectbox('Сценарій рекуперації з етапу 24',
-                list(recup_opts26.keys()),
-                index=list(recup_opts26.values()).index(float(previous26['recuperation_effectiveness'])),
-                key='s26_recup')
-            night_kw26 = st.number_input('Додаткове нічне теплопідтримання, кВт',
-                min_value=0.0, value=float(previous26['night_support_kw']),
-                step=0.1, key='s26_night')
-        calculate26 = st.form_submit_button('Зберегти параметри та розрахувати етап 26',
-            type='primary', use_container_width=True)
-
-    current26 = {
-        'water_volume_m3': v_water26, 'water_density_kg_m3': rho_water26,
-        'water_cp_kj_kg_k': cp_water26, 'pcm_mass_kg': m_pcm26,
-        'pcm_density_kg_m3': rho_pcm26, 'pcm_solidus_c': ts_pcm26,
-        'pcm_liquidus_c': tl_pcm26, 'pcm_latent_kj_kg': latent_pcm26,
-        'pcm_cp_solid_kj_kg_k': cp_s_pcm26, 'pcm_cp_liquid_kj_kg_k': cp_l_pcm26,
-        'pcm_ua_w_k': ua_pcm26, 'tank_ua_w_k': ua_tank26,
-        'tank_cutoff_temp_c': t_cut26, 'tank_max_temp_c': t_max26,
-        'water_initial_temp_c': tw0_26, 'pcm_initial_temp_c': tp0_26,
-        'collector_to_tank_efficiency': eta_loop26,
-        'collector_inlet_offset_k': t_offset26,
-        'collector_min_specific_w_m2': q_on26,
-        'max_discharge_kw': qmax_out26,
-        'recuperation_effectiveness': recup_opts26[recup_label26],
-        'night_support_kw': night_kw26,
-    }
-    prereq26 = ['stage24_corrected_heat_balance_profile',
-                'stage25_collector_resource_profile', 'stage25_collector_parameters']
-    missing26 = [k for k in prereq26 if k not in st.session_state]
-    if calculate26:
-        try:
-            validate_stage26_storage_configuration(current26)
-        except Exception as error26:
-            st.error('Неправильні параметри етапу 26: ' + str(error26))
-        else:
-            st.session_state['stage26_saved_settings'] = current26
-            for state_key in ('stage27_sizing_options', 'stage27_sizing_results',
-                              'stage27_sizing_summary', 'stage27_recommended_profile'):
-                st.session_state.pop(state_key, None)
-            st.success('Параметри етапу 26 перевірено та збережено.')
-
-    if missing26:
-        st.warning('Для етапу 26 потрібно завершити п.24 та п.25. Відсутні: '
-                   + ', '.join(missing26))
-    elif 'stage26_saved_settings' not in st.session_state:
-        st.info('Заповніть параметри та натисніть кнопку розрахунку етапу 26.')
+with tab_storage_load:
+    st.subheader('Етап 26. Повний часовий профіль теплової потреби й попередній заряд')
+    st.caption('Етап 24 задає теплове навантаження активного сушіння. Для нічного режиму '
+               'додатково оцінюємо теплопередачу через огородження і втрати з повітрообміном '
+               'за заданим температурним захистом від конденсації. '
+               'Попередній заряд моделюється лише за фактичними погодними даними попередніх діб NASA POWER.')
+    st.latex(r'\dot Q_{N}=\max(0,UA_{ch}(T_{N,set}-T_a))/1000+'
+             r'\dot m_{da,N}c_{p,da}\max(0,T_{N,set}-T_a)')
+    st.latex(r'T_{N,set}=\max[T_{N,min},T_{dp,a}+\Delta T_{dp,ch}'
+             r'+\Delta T_{margin}+\Delta T_{surface}]')
+    st.warning('Температура точки роси **в камері** зараз не вимірюється. '
+               'У моделі застосовується сценарна оцінка за NASA T2MDEW, '
+               'тому вона НЕ є підтвердженням запобігання конденсації. '
+               'Нічна кінетика сушіння поки не розраховується.')
+    old26 = st.session_state.get('stage26_load_settings',{})
+    with st.form('stage26_new_load_form'):
+        x1,x2,x3=st.columns(3)
+        with x1:
+            rec_options={'0 %':0.0,'50 %':0.5,'100 % — теоретична межа':1.0}
+            old_rec = float(old26.get('recup', 0.5))
+            sel_rec=st.selectbox('Рекуперація з п.24',list(rec_options),
+                index=list(rec_options.values()).index(old_rec))
+            night_mode=st.selectbox('Нічна програма',
+                ['Захист від конденсації','Без нічного теплопідтримання'],
+                index=0 if old26.get('night_mode','Захист від конденсації')=='Захист від конденсації' else 1)
+            precharge_days=st.number_input('Діб попереднього заряду (NASA)',min_value=0,max_value=7,
+                value=int(old26.get('precharge_days',1)),step=1)
+        with x2:
+            dew_extra=st.number_input('Поправка Tdp камери до Tdp NASA, К',min_value=0.0,
+                value=float(old26.get('dew_extra',3.0)),step=0.5)
+            margin=st.number_input('Запас над точкою роси, К',min_value=0.0,
+                value=float(old26.get('margin',2.0)),step=0.5)
+            surface_offset=st.number_input('Поправка Tповерхні нижча за Tповітря, К',
+                min_value=0.0,value=float(old26.get('surface_offset',3.0)),step=0.5)
+        with x3:
+            min_temp=st.number_input('Мінімальна нічна T повітря камери, °C',
+                value=float(old26.get('min_temp',20.0)),step=1.0)
+            air_changes=st.number_input('Нічний повітрообмін, 1/год (сценарій)',
+                min_value=0.0,value=float(old26.get('air_changes',0.1)),step=0.1)
+        submit26=st.form_submit_button('Обчислити етап 26 і перевірити передзаряд',type='primary',
+            use_container_width=True)
+    required26 = ['stage24_corrected_heat_balance_profile','stage25_collector_resource_profile',
+        'stage25_collector_parameters','heat_loss_profile','dryer_geometry']
+    miss26=[k for k in required26 if k not in st.session_state]
+    if miss26:
+        st.info('Для етапу 26 завершити попередні етапи. Відсутні: '+', '.join(miss26))
     else:
+        current_source_hash26=stage26_upstream_fingerprint(
+            st.session_state,float(latitude),float(longitude),int(model_step_minutes))
+        if (not submit26 and 'stage26_load_profile' in st.session_state and
+            st.session_state.get('stage26_source_hash')!=current_source_hash26):
+            for key in ('stage26_load_profile','stage26_precharge_profile','stage26_load_summary',
+                'stage28_sizing_table','stage28_sizing_summary','stage28_recommended_profile',
+                'stage29_verified_profile','stage29_verified_summary'):
+                st.session_state.pop(key,None)
+            st.warning('Змінено п.21, 24, 25, геометрію або часові налаштування. '
+                       'Результати п.26–29 скинуто, потрібен новий розрахунок.')
+    if submit26 and not miss26:
+        opts={'recup':rec_options[sel_rec], 'night_mode':night_mode,
+              'precharge_days':int(precharge_days),'dew_extra':float(dew_extra),
+              'margin':float(margin),'surface_offset':float(surface_offset),
+              'min_temp':float(min_temp),'air_changes':float(air_changes)}
         try:
-            cfg26 = st.session_state['stage26_saved_settings']
-            collector_params26 = st.session_state['stage25_collector_parameters']
-            inputs26 = stage26_build_input_profile(
+            process26, summ26 = stage26_prepare_load_profile(
                 st.session_state['stage24_corrected_heat_balance_profile'],
-                st.session_state['stage25_collector_resource_profile'], cfg26)
-            # Захист від застарілого підбору п.27 після зміни даних п.24–26.
-            import hashlib
-            import json
-            upstream_data26 = inputs26[['ambient_c', 'poa_w_m2',
-                                         'thermal_demand_kw']]
-            upstream_signature26 = hashlib.sha256(
-                (
-                    json.dumps({'storage': cfg26, 'collector': collector_params26},
-                               sort_keys=True, default=str)
-                    + upstream_data26.to_json(date_format='iso', orient='split')
-                ).encode('utf-8')
-            ).hexdigest()
-            if st.session_state.get('stage26_upstream_signature') != upstream_signature26:
-                for state_key in ('stage27_sizing_options', 'stage27_sizing_results',
-                                  'stage27_sizing_summary', 'stage27_recommended_profile'):
-                    st.session_state.pop(state_key, None)
-                st.session_state['stage26_upstream_signature'] = upstream_signature26
-            result26, summary26 = simulate_water_pcm_storage_stage26(
-                inputs26, cfg26, collector_params26, int(model_step_minutes))
-        except Exception as exc26:
-            st.error('Не вдалося завершити розрахунок етапу 26: ' + str(exc26))
-            for state_key in ('stage26_storage_profile', 'stage26_storage_summary',
-                              'stage26_storage_input_profile'):
-                st.session_state.pop(state_key, None)
+                st.session_state['stage25_collector_resource_profile'],
+                st.session_state['heat_loss_profile'],st.session_state['dryer_geometry'],
+                opts['recup'],opts['night_mode'],opts['dew_extra'],opts['margin'],
+                opts['surface_offset'],opts['min_temp'],opts['air_changes'])
+            before26=stage26_build_precharge_profile(
+                process_start=process26.index[0],precharge_days=opts['precharge_days'],
+                latitude=float(latitude),longitude=float(longitude),
+                step_minutes=int(model_step_minutes),
+                collector_params=st.session_state['stage25_collector_parameters'])
+        except Exception as err26:
+            st.error('Не вдалося сформувати п.26: '+str(err26))
+            for k in ('stage26_load_profile','stage26_precharge_profile','stage26_load_summary'):
+                st.session_state.pop(k,None)
         else:
-            st.session_state['stage26_storage_profile'] = result26
-            st.session_state['stage26_storage_summary'] = summary26
-            st.session_state['stage26_storage_input_profile'] = inputs26
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric('Енергоємність, кВт·год', f"{summary26['storage_capacity_kwh']:.2f}")
-            m2.metric('SOC на початку', f"{summary26['initial_soc_pct']:.1f} %")
-            m3.metric('SOC наприкінці', f"{summary26['final_soc_pct']:.1f} %")
-            m4.metric('Покриття теплової потреби', f"{summary26['coverage_pct']:.1f} %")
-            n1, n2, n3, n4 = st.columns(4)
-            n1.metric('Теплова потреба', f"{summary26['required_energy_kwh']:.2f} кВт·год")
-            n2.metric('Віддано сушарці', f"{summary26['delivered_energy_kwh']:.2f} кВт·год")
-            n3.metric('Дефіцит', f"{summary26['unmet_energy_kwh']:.2f} кВт·год")
-            n4.metric('Заряд від колектора', f"{summary26['collector_to_tank_kwh']:.2f} кВт·год")
-            if summary26['has_unmet_load']:
-                st.warning('Бак/колектор у цьому сценарії не забезпечує весь тепловий попит. '
-                           'Див. дефіцит у часовому профілі. Для перевірки розміру переходьте до п.27.')
-            if not (cfg26['tank_cutoff_temp_c'] < cfg26['pcm_solidus_c']
-                    < cfg26['pcm_liquidus_c'] < cfg26['tank_max_temp_c']):
-                st.warning('Інтервал плавлення PCM не повністю лежить у робочому '
-                           'температурному діапазоні бака; частка прихованої '
-                           'теплоти не буде повністю доступна.')
-            if cfg26['night_support_kw'] == 0:
-                st.caption('Нічне підтримання = 0 кВт. Це відповідає чинній постановці '
-                           'етапів 15–24, але не доводить безперервного теплового '
-                           'забезпечення вночі; повний нічний алгоритм буде в п.33.')
-            st.markdown('**Графік 26.1 — температура води і PCM**')
-            st.line_chart(result26[['stage26_water_temp_c', 'stage26_pcm_temp_c']].rename(
-                columns={'stage26_water_temp_c': 'Вода, °C', 'stage26_pcm_temp_c': 'PCM, °C'}),
-                width='stretch')
-            st.markdown('**Графік 26.2 — SOC і частка рідкого PCM**')
-            soc_chart26 = result26[['stage26_soc_pct', 'stage26_pcm_liquid_fraction']].copy()
-            soc_chart26['stage26_pcm_liquid_fraction'] *= 100
-            st.line_chart(soc_chart26.rename(columns={
-                'stage26_soc_pct': 'SOC, %',
-                'stage26_pcm_liquid_fraction': 'Рідка фаза PCM, %'}), width='stretch')
-            st.markdown('**Графік 26.3 — теплова потужність: генерація, заряд, потреба, віддача**')
-            st.line_chart(result26[[
-                'stage26_collector_available_kw', 'stage26_collector_to_tank_kw',
-                'stage26_thermal_demand_kw', 'stage26_delivered_kw', 'stage26_uncovered_kw'
-            ]].rename(columns={
-                'stage26_collector_available_kw': 'Можлива генерація, кВт',
-                'stage26_collector_to_tank_kw': 'Фактичний заряд, кВт',
-                'stage26_thermal_demand_kw': 'Потрібна потужність, кВт',
-                'stage26_delivered_kw': 'Віддано сушарці, кВт',
-                'stage26_uncovered_kw': 'Непокрита потреба, кВт',
-            }), width='stretch')
-            if abs(summary26['energy_balance_residual_kwh']) > 1e-6:
-                st.warning('Перевірка балансу: нев’язка '
-                    f"{summary26['energy_balance_residual_kwh']:.6g} кВт·год")
-            st.caption('Баланс: ΔUводи+PCM = Qкол→бак − Qдо сушарки − Qвтрат бака. '
-                       f"Нев’язка за цикл: {summary26['energy_balance_residual_kwh']:.3e} кВт·год. "
-                       'SOC визначається відносно температури припинення віддачі; '
-                       'це не гарантія доступності всього запасу за обмеженого UA PCM.')
-            st.download_button('Завантажити часовий ряд етапу 26 (CSV)',
-                data=dataframe_to_csv_bytes(result26),
-                file_name='stage26_water_pcm_storage.csv', mime='text/csv',
-                key='s26_csv_download', use_container_width=True)
-
+            st.session_state['stage26_source_hash']=current_source_hash26
+            st.session_state['stage26_load_settings']=opts
+            st.session_state['stage26_load_profile']=process26
+            st.session_state['stage26_precharge_profile']=before26
+            st.session_state['stage26_load_summary']=summ26
+            for k in ('stage28_sizing_table','stage28_sizing_summary','stage28_recommended_profile',
+                      'stage29_verified_profile','stage29_verified_summary'):
+                st.session_state.pop(k,None)
+            st.success('Профіль навантаження сформовано; попередній заряд завантажено окремо.')
+    if 'stage26_load_profile' in st.session_state:
+        p26=st.session_state['stage26_load_profile']; s26=st.session_state['stage26_load_summary']
+        c1,c2,c3,c4=st.columns(4)
+        c1.metric('Денний цикл',f"{s26['day_heat_kwh']:.2f} кВт·год")
+        c2.metric('Нічне теплопідтримання',f"{s26['night_heat_kwh']:.2f} кВт·год")
+        c3.metric('Загальна теплова потреба',f"{s26['total_heat_kwh']:.2f} кВт·год")
+        c4.metric('Пікова потреба',f"{s26['peak_heat_kw']:.2f} кВт")
+        st.line_chart(p26[['required_drying_kw','night_maintenance_kw','thermal_demand_kw']].rename(
+            columns={'required_drying_kw':'Сушіння, кВт',
+                     'night_maintenance_kw':'Нічний захист, кВт',
+                     'thermal_demand_kw':'Разом, кВт'}))
+        pre26=st.session_state['stage26_precharge_profile']
+        st.caption(f'Наявно попереднього погодного профілю: {len(pre26)*int(model_step_minutes)/60:.0f} год. '
+                   'Нуль діб означає холодний старт із температури довкілля на початку сушіння.')
+        st.download_button('CSV: теплова потреба п.26',data=dataframe_to_csv_bytes(p26),
+            file_name='stage26_full_heat_demand.csv',mime='text/csv')
 
 # ---------------------------------------------------------------------
-# 22. ПОПЕРЕДНІЙ ПІДБІР ТЕПЛОВОГО АКУМУЛЯТОРА — ЕТАП 27
+# 22. ЕТАП 27 — МАТЕРІАЛ PCM І КОНСТРУКТИВНІ ОБМЕЖЕННЯ
+# ---------------------------------------------------------------------
+with tab_storage_material:
+    st.subheader('Етап 27. Вибір PCM, температурних меж і конструктивних параметрів')
+    st.caption('Задаються ТІЛЬКИ теплофізичні властивості вибраного матеріалу та проєктні '
+               'обмеження. Об’єм води, маса PCM, UA бака і UA вода–PCM НЕ вводяться: '
+               'вони обчислюються на етапі 28 для кожного кандидата.')
+    st.latex(r'T_{cut}=T_{dry}+\Delta T_{HX,min},\quad'
+             r'E_{w}=\frac{\rho_wV_wc_w(T_{max}-T_{cut})}{3600}')
+    st.latex(r'E_{pcm}=\frac{m_{pcm}\,[h(T_{max})-h(T_{cut})]}{3600}')
+    default27={
+       'water_density_kg_m3':997.0,'water_cp_kj_kg_k':4.186,
+       'pcm_density_kg_m3':850.0,'pcm_cp_solid_kj_kg_k':2.0,
+       'pcm_cp_liquid_kj_kg_k':2.2,'pcm_latent_kj_kg':180.0,
+       'pcm_solidus_c':50.0,'pcm_liquidus_c':56.0,
+       'pcm_conductivity_w_m_k':0.25,'pcm_plate_thickness_m':0.025,
+       'pcm_water_h_w_m2_k':100.0,'pcm_packing_fraction':0.80,
+       'insulation_conductivity_w_m_k':0.037,'insulation_thickness_m':0.05,
+       'tank_aspect_h_d':1.5,'water_h_w_m2_k':100.0,'outside_h_w_m2_k':8.0,
+       'tank_freeboard_fraction':0.10,'extra_piping_ua_w_k':0.0,
+       'drying_air_c':40.0,'hx_min_approach_k':5.0,'tank_max_c':75.0,
+       'collector_loop_eff':0.90,'collector_inlet_offset_k':2.0,
+       'collector_on_w_m2':40.0,'water_volume_min_m3':0.04,
+       'tank_volume_limit_m3':8.0,'acceptable_unmet_fraction':0.001,
+       'pcm_reference':'Умовний PCM (тільки сценарій, не паспорт)',
+    }
+    old27=dict(default27);old27.update(st.session_state.get('stage27_design_cfg',{}))
+    with st.form('stage27_material_form'):
+        st.markdown('**А. Властивості води та PCM**')
+        x,y,z=st.columns(3)
+        with x:
+            rho_w=st.number_input('Густина води, кг/м³',min_value=1.0,value=float(old27['water_density_kg_m3']))
+            cp_w=st.number_input('c води, кДж/(кг·К)',min_value=.01,value=float(old27['water_cp_kj_kg_k']),format='%.3f')
+            rho_pcm=st.number_input('Густина PCM, кг/м³',min_value=1.0,value=float(old27['pcm_density_kg_m3']))
+            pcm_ref=st.text_input('Виробник / джерело PCM',value=str(old27['pcm_reference']))
+        with y:
+            ts=st.number_input('T початку плавлення, °C',value=float(old27['pcm_solidus_c']))
+            tl=st.number_input('T кінця плавлення, °C',value=float(old27['pcm_liquidus_c']))
+            latent=st.number_input('Питома теплота плавлення, кДж/кг',min_value=0.1,value=float(old27['pcm_latent_kj_kg']))
+            pcm_lam=st.number_input('Теплопровідність PCM, Вт/(м·К)',min_value=.001,
+                value=float(old27['pcm_conductivity_w_m_k']),format='%.3f')
+        with z:
+            cp_s=st.number_input('c твердого PCM, кДж/(кг·К)',min_value=.01,value=float(old27['pcm_cp_solid_kj_kg_k']))
+            cp_l=st.number_input('c рідкого PCM, кДж/(кг·К)',min_value=.01,value=float(old27['pcm_cp_liquid_kj_kg_k']))
+            thickness=st.number_input('Ефективна товщина пластини PCM, м',min_value=.001,
+                value=float(old27['pcm_plate_thickness_m']),step=.005,format='%.3f')
+            h_pcm=st.number_input('h вода–капсула PCM, Вт/(м²·К), сценарій',min_value=1.0,
+                value=float(old27['pcm_water_h_w_m2_k']),step=10.0)
+        st.markdown('**Б. Конструкція бака та теплові межі**')
+        x,y,z=st.columns(3)
+        with x:
+            t_dry=st.number_input('Цільова T сушіння, °C',value=float(old27['drying_air_c']),step=1.0)
+            hx_approach=st.number_input('Мінімальний температурний напір HX, К',min_value=.1,
+                value=float(old27['hx_min_approach_k']),step=1.0)
+            tmax=st.number_input('Верхня проєктна T бака, °C',value=float(old27['tank_max_c']))
+            minwater=st.number_input('Мін. технологічний об’єм води, м³',min_value=.001,
+                value=float(old27['water_volume_min_m3']),format='%.3f')
+            maxvol=st.number_input('Макс. внутрішній об’єм бака, м³',min_value=.1,
+                value=float(old27['tank_volume_limit_m3']))
+        with y:
+            ins_lam=st.number_input('λ ізоляції, Вт/(м·К)',min_value=.001,
+                value=float(old27['insulation_conductivity_w_m_k']),format='%.3f')
+            ins_thick=st.number_input('Товщина теплоізоляції, м',min_value=.001,
+                value=float(old27['insulation_thickness_m']),format='%.3f')
+            aspect=st.number_input('Відношення висоти бака до діаметра H/D',min_value=.2,
+                value=float(old27['tank_aspect_h_d']))
+            freeboard=st.number_input('Вільний об’єм бака, %',min_value=0.0,max_value=29.0,
+                value=float(old27['tank_freeboard_fraction']*100),step=1.0)
+            packing=st.number_input('Частка PCM в об’ємі модулів, %',min_value=1.0,max_value=100.0,
+                value=float(old27['pcm_packing_fraction']*100))
+        with z:
+            h_inside=st.number_input('h вода–стінка бака, Вт/(м²·К)',min_value=1.0,
+                value=float(old27['water_h_w_m2_k']))
+            h_out=st.number_input('h бак–довкілля, Вт/(м²·К)',min_value=1.0,
+                value=float(old27['outside_h_w_m2_k']))
+            pipe_ua=st.number_input('Додаткові втрати трубопроводів UA, Вт/К',min_value=0.0,
+                value=float(old27['extra_piping_ua_w_k']))
+            eta_loop=st.number_input('ККД передачі колектор→бак (сценарій)',min_value=.01,max_value=1.0,
+                value=float(old27['collector_loop_eff']))
+            inlet_offset=st.number_input('T входу колектора − T бака, К',min_value=0.0,
+                value=float(old27['collector_inlet_offset_k']))
+            q_on=st.number_input('Поріг увімкнення колектора, Вт/м²',min_value=0.0,
+                value=float(old27['collector_on_w_m2']))
+        saved27=st.form_submit_button('Перевірити матеріал і конструктивні межі п.27',type='primary',
+            use_container_width=True)
+    cfg27=dict(old27)
+    cfg27.update(water_density_kg_m3=rho_w,water_cp_kj_kg_k=cp_w,
+        pcm_density_kg_m3=rho_pcm,pcm_cp_solid_kj_kg_k=cp_s,
+        pcm_cp_liquid_kj_kg_k=cp_l,pcm_latent_kj_kg=latent,
+        pcm_solidus_c=ts,pcm_liquidus_c=tl,pcm_conductivity_w_m_k=pcm_lam,
+        pcm_plate_thickness_m=thickness,pcm_water_h_w_m2_k=h_pcm,
+        pcm_packing_fraction=packing/100.0,insulation_conductivity_w_m_k=ins_lam,
+        insulation_thickness_m=ins_thick,tank_aspect_h_d=aspect,
+        water_h_w_m2_k=h_inside,outside_h_w_m2_k=h_out,
+        tank_freeboard_fraction=freeboard/100.0,extra_piping_ua_w_k=pipe_ua,
+        drying_air_c=t_dry,hx_min_approach_k=hx_approach,tank_max_c=tmax,
+        collector_loop_eff=eta_loop,collector_inlet_offset_k=inlet_offset,
+        collector_on_w_m2=q_on,water_volume_min_m3=minwater,
+        tank_volume_limit_m3=maxvol,pcm_reference=pcm_ref)
+    if saved27:
+        try:
+            stage27_validate_design(cfg27)
+            ewm,epm=stage27_energy_per_unit_design(cfg27)
+            check27=stage27_derive_geometry_and_transfer(.3,80.0,cfg27,7.0)
+        except Exception as err27:
+            st.error('Некоректні дані п.27: '+str(err27))
+        else:
+            st.session_state['stage27_design_cfg']=cfg27
+            for k in ('stage28_sizing_table','stage28_sizing_summary','stage28_recommended_profile',
+                      'stage29_verified_profile','stage29_verified_summary'):
+                st.session_state.pop(k,None)
+            st.success('Дані збережено. Об’єм води й масу PCM визначатиме п.28.')
+    if 'stage27_design_cfg' in st.session_state:
+        c=st.session_state['stage27_design_cfg']
+        ewm,epm=stage27_energy_per_unit_design(c)
+        c1,c2,c3=st.columns(3)
+        c1.metric('T припинення віддачі',f"{c['drying_air_c']+c['hx_min_approach_k']:.1f} °C")
+        c2.metric('Корисна енергоємність води',f'{ewm:.2f} кВт·год/м³')
+        c3.metric('Корисна енергоємність PCM',f'{epm*1000:.2f} кВт·год/т')
+        st.info('Теплофізичні властивості PCM за замовчуванням — **непаспортні сценарні**. '
+                'Для наукової валідації потрібні виробник, модель та властивості за температурою.')
+
+# ---------------------------------------------------------------------
+# 23. ЕТАП 28 — АВТОМАТИЧНИЙ ПІДБІР ТЕПЛОВОЇ ЄМНОСТІ
 # ---------------------------------------------------------------------
 with tab_storage_sizing:
-    st.subheader('Етап 27. Підбір об’єму води та маси PCM за потрібною енергоємністю')
-    st.caption('Порівняння конструктивних варіантів за корисною енергоємністю, '
-               'внутрішнім об’ємом бака та забезпеченням розрахункової теплової '
-               'потреби протягом 36 годин.')
-    st.markdown('**Формула 27.1 — максимальний неперервний дефіцит теплоти**')
-    st.latex(r'E_{def,max}=\max_{0\le i\le j<N}\sum_{k=i}^{j}'
-             r'\big[\dot Q_{load,k}+\dot Q_{loss,k}-\dot Q_{col,k}\big]\Delta t')
-    st.markdown('**Формула 27.2 — попередній запас і розподіл за носіями**')
-    st.latex(r'E_{design}=E_{def,max}\,K_{reserve}/\eta_{usable},\quad'
-             r'V_w=\frac{(1-s_{pcm})E_{design}\cdot3600}'
-             r'{\rho_wc_w(T_{max}-T_{cut})},\quad'
-             r'm_{pcm}=\frac{s_{pcm}E_{design}\cdot3600}'
-             r'{h_{pcm}(T_{max})-h_{pcm}(T_{cut})}')
-    st.caption('E — кВт·год; Δt — год; ρw — кг/м³; cw — кДж/(кг·К); '
-               'sPCM — частка енергоємності, а не маси. '
-               'Номінальні розміри уточнюються повним розрахунком п.26.')
-    st.warning('**Гранична умова підбору:** для порівняння варіантів '
-               'Tводи(0) = TPCM(0) = Tmax (заздалегідь повністю заряджений бак). '
-               'Це НЕ гарантує, що колектор встигне його зарядити до початку сушіння. '
-               'Без попереднього циклу заряджання результат не є остаточним проєктним підбором.')
-
-    if not all(k in st.session_state for k in (
-        'stage26_storage_input_profile', 'stage26_saved_settings', 'stage25_collector_parameters')):
-        st.info('Спочатку успішно виконайте етап 26 у вкладці «Тепловий акумулятор».')
+    st.subheader('Етап 28. Автоматичний розрахунок V води, m PCM та геометрії бака')
+    st.caption('Кожен варіант перевіряється часовою моделлю з реальною погодою, '
+              'тепловтратами за габаритами та початковим станом без безоплатного «100 % SOC». '
+              'Результат без попереднього заряду може бути: «фізично неможливо».')
+    st.latex(r'E_{def,max}=\max_{i\le j}\sum_{k=i}^{j}'
+             r'[\dot Q_{load,k}-\dot Q_{col,ref,k}]\Delta t')
+    st.latex(r'E_{design}=K_{res}E_{def,max}/\eta_{use},\quad'
+             r'V_w=\max(V_{w,min},(1-s)E_{design}/e_w),\;'
+             r'm_{pcm}=sE_{design}/e_{pcm}')
+    if not all(k in st.session_state for k in ('stage26_load_profile','stage27_design_cfg',
+                                              'stage25_collector_parameters','stage26_precharge_profile')):
+        st.info('Спочатку сформуй п.26 і збережи властивості/обмеження у п.27.')
     else:
-        prev27 = st.session_state.get('stage27_sizing_options', {})
-        with st.form('stage27_sizing_form', clear_on_submit=False):
-            x, y, z = st.columns(3)
-            with x:
-                safety27 = st.number_input('Коефіцієнт запасу Kрез',
-                    min_value=1.0, max_value=5.0, step=0.1,
-                    value=float(prev27.get('safety_factor', 1.3)), key='s27_safety')
-                util27 = st.number_input('Коеф. використання енергоємності ηusable',
-                    min_value=0.1, max_value=1.0, step=0.05,
-                    value=float(prev27.get('utilization_factor', 0.90)), key='s27_util')
-            with y:
-                pcm_share27 = st.slider('Цільова частка енергоємності PCM, %',
-                    min_value=0, max_value=90, step=10,
-                    value=int(prev27.get('pcm_share_pct', 40)), key='s27_pcm_share')
-                material_pct27 = st.number_input('Частка власне PCM в об’ємі модулів, %',
-                    min_value=10.0, max_value=100.0, step=5.0,
-                    value=float(prev27.get('pcm_module_material_pct', 80.0)), key='s27_pcm_packing')
-            with z:
-                inlet_design27 = st.number_input('Опорна T входу колектора, °C',
-                    value=float(prev27.get('design_collector_inlet_temp_c', 55.0)),
-                    step=1.0, key='s27_design_temp')
-                min_water27 = st.number_input('Мінімальний об’єм води, м³',
-                    min_value=0.001, value=float(prev27.get('min_water_volume_m3', 0.06)),
-                    step=0.01, format='%.3f', key='s27_min_water')
-                max_volume27 = st.number_input('Максимальний об’єм бака, м³',
-                    min_value=0.1, value=float(prev27.get('maximum_storage_volume_m3', 8.0)),
-                    step=0.5, key='s27_max_vol')
-            sizing27_clicked = st.form_submit_button('Розрахувати та перевірити варіанти п.27',
-                type='primary', use_container_width=True)
-
-        if sizing27_clicked:
-            options27 = {
-                'safety_factor': float(safety27),
-                'utilization_factor': float(util27),
-                'pcm_share_pct': int(pcm_share27),
-                'pcm_module_material_pct': float(material_pct27),
-                'design_collector_inlet_temp_c': float(inlet_design27),
-                'min_water_volume_m3': float(min_water27),
-                'maximum_storage_volume_m3': float(max_volume27),
-            }
+        prior28=st.session_state.get('stage28_sizing_opts',{})
+        with st.form('stage28_sizing_form'):
+            c1,c2=st.columns(2)
+            with c1:
+                reserve28=st.number_input('Коефіцієнт проєктного запасу',min_value=1.0,
+                    max_value=5.0,value=float(prior28.get('reserve',1.25)),step=.05)
+            with c2:
+                utilization28=st.number_input('Розрахункова частка використання запасу',
+                    min_value=.1,max_value=1.0,value=float(prior28.get('utilization',.90)),step=.05)
+            clicked28=st.form_submit_button('Підібрати бак за результатами п.26–27',
+                type='primary',use_container_width=True)
+        if clicked28:
             try:
-                table27, report27, profile27 = size_water_pcm_storage_stage27(
-                    inputs=st.session_state['stage26_storage_input_profile'],
-                    base_cfg=st.session_state['stage26_saved_settings'],
-                    collector_params=st.session_state['stage25_collector_parameters'],
-                    step_minutes=int(model_step_minutes),
-                    safety_factor=options27['safety_factor'],
-                    utilization_factor=options27['utilization_factor'],
-                    preferred_pcm_energy_share=options27['pcm_share_pct']/100.0,
-                    pcm_module_material_fraction=options27['pcm_module_material_pct']/100.0,
-                    design_collector_inlet_temp_c=options27['design_collector_inlet_temp_c'],
-                    min_water_volume_m3=options27['min_water_volume_m3'],
-                    maximum_storage_volume_m3=options27['maximum_storage_volume_m3'],
-                )
-            except Exception as error27:
-                st.error('Помилка розрахунку п.27: ' + str(error27))
-                for state_key in ('stage27_sizing_results', 'stage27_sizing_summary',
-                                  'stage27_recommended_profile'):
-                    st.session_state.pop(state_key, None)
+                tbl28,rep28,prof28=stage28_auto_size_storage(
+                    st.session_state['stage26_load_profile'],
+                    st.session_state['stage26_precharge_profile'],
+                    st.session_state['stage27_design_cfg'],
+                    st.session_state['stage25_collector_parameters'],
+                    int(model_step_minutes),float(reserve28),float(utilization28))
+            except Exception as err28:
+                st.error('Помилка підбору п.28: '+str(err28))
+                for k in ('stage28_sizing_table','stage28_sizing_summary','stage28_recommended_profile'):
+                    st.session_state.pop(k,None)
             else:
-                st.session_state['stage27_sizing_options'] = options27
-                st.session_state['stage27_sizing_results'] = table27
-                st.session_state['stage27_sizing_summary'] = report27
-                st.session_state['stage27_recommended_profile'] = profile27
-
-        if 'stage27_sizing_results' in st.session_state:
-            table27 = st.session_state['stage27_sizing_results']
-            report27 = st.session_state['stage27_sizing_summary']
-            profile27 = st.session_state['stage27_recommended_profile']
-            u1, u2 = st.columns(2)
-            u1.metric('Найбільший безперервний дефіцит',
-                      f"{report27['maximum_consecutive_deficit_kwh']:.2f} кВт·год")
-            u2.metric('Попередня цільова енергоємність',
-                      f"{report27['minimum_nominal_energy_target_kwh']:.2f} кВт·год")
-            st.markdown('**Таблиця 27.1 — перевірені частки PCM та потрібні об’єми**')
-            st.caption('Варіант із 0 % PCM наведено як контрольний для порівняння; він не розглядається як рекомендована патентна конфігурація.')
-            st.dataframe(table27.rename(columns={
-                'pcm_energy_share_pct': 'Енергоємність PCM, %',
-                'water_volume_m3': 'Вода, м³',
-                'pcm_mass_kg': 'PCM, кг',
-                'pcm_modules_volume_m3': 'Об’єм PCM-модулів, м³',
-                'total_tank_internal_volume_m3': 'Внутрішній об’єм бака, м³',
-                'nominal_thermal_capacity_kwh': 'Енергоємність, кВт·год',
-                'heat_coverage_pct': 'Покриття, %',
-                'unmet_heat_kwh': 'Дефіцит, кВт·год',
-                'meets_full_coverage': 'Повне покриття',
-                'status': 'Стан',
-            }), hide_index=True, width='stretch')
-            if report27['chosen_option_feasible']:
-                best27 = report27['recommended_configuration']
-                perf27 = report27['recommended_performance']
-                st.success('Серед перевірених конфігурацій «вода + PCM» знайдено варіант із '
-                           'повним покриттям поточного розрахункового навантаження '
-                           'та найменшим оціненим внутрішнім об’ємом бака.')
-                r1, r2, r3, r4 = st.columns(4)
-                r1.metric('Об’єм води', f"{best27['water_volume_m3']:.3f} м³")
-                r2.metric('Маса PCM', f"{best27['pcm_mass_kg']:.1f} кг")
-                r3.metric('Розрахунковий об’єм бака',
-                          f"{report27['recommended_total_tank_volume_m3']:.3f} м³")
-                r4.metric('Покриття потреби', f"{perf27['coverage_pct']:.1f} %")
-                st.markdown('**Графік 27.1 — підтвердження режиму рекомендованого варіанта**')
-                st.line_chart(profile27[['stage26_soc_pct']].rename(
-                    columns={'stage26_soc_pct': 'SOC підібраного акумулятора, %'}),
-                    width='stretch')
-                st.markdown('**Графік 27.2 — теплова потреба та її покриття**')
-                st.line_chart(profile27[[
-                    'stage26_thermal_demand_kw', 'stage26_delivered_kw',
-                    'stage26_uncovered_kw'
-                ]].rename(columns={
-                    'stage26_thermal_demand_kw': 'Потрібна потужність, кВт',
-                    'stage26_delivered_kw': 'Віддано сушарці, кВт',
-                    'stage26_uncovered_kw': 'Дефіцит, кВт',
-                }), width='stretch')
-                st.download_button('Завантажити часовий профіль рекомендованого варіанта',
-                    data=dataframe_to_csv_bytes(profile27),
-                    file_name='stage27_recommended_tank_profile.csv',
-                    mime='text/csv', key='s27_best_download', use_container_width=True)
+                st.session_state['stage28_sizing_opts']={'reserve':reserve28,'utilization':utilization28}
+                st.session_state['stage28_sizing_table']=tbl28
+                st.session_state['stage28_sizing_summary']=rep28
+                st.session_state['stage28_recommended_profile']=prof28
+                st.session_state.pop('stage29_verified_profile',None)
+                st.session_state.pop('stage29_verified_summary',None)
+        if 'stage28_sizing_table' in st.session_state:
+            rep=st.session_state['stage28_sizing_summary']
+            c1,c2,c3=st.columns(3)
+            c1.metric('Попередній безперервний дефіцит',f"{rep['maximum_consecutive_deficit_kwh']:.2f} кВт·год")
+            c2.metric('Початкова цільова ємність',f"{rep['initial_target_kwh']:.2f} кВт·год")
+            c3.metric('Попередній заряд',f"{rep['precharge_hours']:.0f} год")
+            st.dataframe(st.session_state['stage28_sizing_table'].rename(columns={
+              'pcm_energy_share_pct':'Частка енергоємності PCM, %',
+              'water_volume_m3':'V води, м³','pcm_mass_kg':'m PCM, кг',
+              'tank_internal_volume_m3':'Повний об’єм бака, м³',
+              'nominal_capacity_kwh':'Номінальна ємність, кВт·год',
+              'heat_shortfall_kwh':'Дефіцит, кВт·год','coverage_pct':'Покриття, %',
+              'solar_precharge_kwh':'Заряд до сушіння, кВт·год',
+              'feasible':'Результат','status':'Пояснення'}),hide_index=True)
+            if rep['found']:
+                x=rep['recommended']; st.success('Знайдено умовно прийнятну комбінацію '
+                    '«вода+PCM» серед проаналізованих часток за найменшим внутрішнім об’ємом.')
+                c1,c2,c3,c4=st.columns(4)
+                c1.metric('V води',f"{x['water_volume_m3']:.3f} м³")
+                c2.metric('m PCM',f"{x['pcm_mass_kg']:.1f} кг")
+                c3.metric('Повний бак',f"{x['tank_internal_volume_m3']:.3f} м³")
+                c4.metric('Покриття',f"{x['heat_coverage_pct']:.2f} %")
             else:
-                st.error('Жоден перевірений варіант не покрив усю потребу в '
-                         'заданих обмеженнях. Перевірте температуру відсічення, '
-                         'максимальну віддачу в сушарку, UA PCM та межу об’єму бака.')
-            st.caption(report27['design_note'])
-            st.caption('Критерій вибору серед перевірених варіантів — '
-                       '**мінімальний загальний внутрішній об’єм**, а не мінімальна '
-                       'вартість. Для розрахунку економічно оптимального варіанта '
-                       'потрібні ціни PCM, водяної ємності й теплообмінних модулів.')
-            st.download_button('Завантажити таблицю підбору етапу 27',
-                data=dataframe_to_csv_bytes(table27), file_name='stage27_storage_sizing.csv',
-                mime='text/csv', key='s27_table_download', use_container_width=True)
+                st.error('За наданих умов варіант повного покриття не знайдений. '
+                    'Це може означати недостатнє передзаряджання, малу площу колектора, '
+                    'обмежений об’єм бака або нестачу початкового теплозапасу.')
+            st.caption('0 % PCM — лише контрольне порівняння, не рекомендована конструкція за патентом.')
+            st.caption('Розрахункове UA теплообмінника взято як нижню оцінку з пікової потреби '
+                'та мінімального температурного напору. Остаточний проєкт HX виконується на наступному етапі.')
+            st.download_button('CSV: варіанти бака п.28',
+                data=dataframe_to_csv_bytes(st.session_state['stage28_sizing_table']),
+                file_name='stage28_tank_autosizing.csv',mime='text/csv')
 
+# ---------------------------------------------------------------------
+# 24. ЕТАП 29 — НЕСТАЦІОНАРНА ВЕРИФІКАЦІЯ ОБРАНОЇ КОНФІГУРАЦІЇ
+# ---------------------------------------------------------------------
+with tab_storage_verification:
+    st.subheader('Етап 29. Нестаціонарна перевірка підібраного акумулятора')
+    st.latex(r'C_w\dot T_w=\dot Q_{col}-\dot Q_{HX}-UA_{tank}(T_w-T_a)-\dot Q_{pcm}')
+    st.latex(r'm_{pcm}\dot h_{pcm}=\dot Q_{pcm},\;'
+             r'\dot Q_{pcm}=UA_{pcm}(T_w-T_{pcm})')
+    st.latex(r'\mathrm{SOC}=\mathrm{clip}\left('\
+             r'\frac{U(T_w,T_{pcm})-U(T_{cut},T_{cut})}'
+             r'{U(T_{max},T_{max})-U(T_{cut},T_{cut})},0,1\right)')
+    if 'stage28_sizing_summary' not in st.session_state:
+        st.info('Спочатку виконай підбір п.28.')
+    elif not st.session_state['stage28_sizing_summary']['found']:
+        st.warning('Немає підібраного конфігураційного варіанта для перевірки. '
+                   'Зміни період попереднього заряду або конструктивні обмеження.')
+    else:
+        if st.button('Повторно змоделювати обраний бак',type='primary',use_container_width=True):
+            cfg29=st.session_state['stage27_design_cfg']
+            rec=st.session_state['stage28_sizing_summary']['recommended']
+            full=pd.concat([st.session_state['stage26_precharge_profile'],
+                st.session_state['stage26_load_profile']])
+            try:
+                prof29,summ29=simulate_stage29_tank(full,rec['water_volume_m3'],
+                    rec['pcm_mass_kg'],cfg29,st.session_state['stage25_collector_parameters'],
+                    int(model_step_minutes))
+            except Exception as err29:
+                st.error('П.29: '+str(err29))
+            else:
+                st.session_state['stage29_verified_profile']=prof29
+                st.session_state['stage29_verified_summary']=summ29
+        if 'stage29_verified_profile' in st.session_state:
+            p29=st.session_state['stage29_verified_profile']
+            s29=st.session_state['stage29_verified_summary']
+            c1,c2,c3,c4=st.columns(4)
+            c1.metric('Покриття теплової потреби',f"{s29['heat_coverage_pct']:.2f} %")
+            c2.metric('Дефіцит',f"{s29['heat_shortfall_kwh']:.3f} кВт·год")
+            c3.metric('SOC на старті сушіння',f"{s29['soc_at_drying_start_pct']:.1f} %")
+            c4.metric('Розрахований UA втрат бака',f"{s29['tank_ua_w_k']:.2f} Вт/К")
+            st.markdown('**Температури води й PCM**')
+            st.line_chart(p29[['stage29_water_temp_c','stage29_pcm_temp_c']].rename(
+                columns={'stage29_water_temp_c':'Вода, °C',
+                         'stage29_pcm_temp_c':'PCM, °C'}))
+            st.markdown('**SOC та частка розплавленого PCM**')
+            st.line_chart(p29[['stage29_soc_pct','stage29_pcm_liquid_pct']].rename(
+                columns={'stage29_soc_pct':'SOC, %',
+                         'stage29_pcm_liquid_pct':'PCM рідкий, %'}))
+            st.markdown('**Теплові потоки**')
+            st.line_chart(p29[['stage29_collector_charge_kw','stage29_demand_kw',
+                'stage29_to_dryer_kw','stage29_deficit_kw']].rename(columns={
+                'stage29_collector_charge_kw':'Колектор → бак, кВт',
+                'stage29_demand_kw':'Потреба, кВт',
+                'stage29_to_dryer_kw':'Бак → сушарка, кВт',
+                'stage29_deficit_kw':'Дефіцит, кВт'}))
+            st.caption(f"Енергетична нев’язка всього горизонту: "
+                f"{s29['energy_balance_residual_kwh']:.8f} кВт·год.")
+            if s29['pcm_lumped_validity_warning']:
+                st.warning(f"Bi PCM ≈ {s29['pcm_biot']:.2f} > 0,1. "
+                    'Ізотермічний PCM-вузол не має підстав вважатися просторово однорідним. '
+                    'Для достовірної швидкості заряду/розряду потрібна розподілена модель '
+                    'теплопровідності капсули або експериментально визначений UA.')
+            st.warning('Додатний результат — перевірка ПРОЄКТНОГО сценарію за ідеалізованими '
+                'властивостями PCM та спрощеним HX. Це ще не валідована установка. '
+                'До остаточного підбору необхідні реальні дані PCM і тепловий розрахунок HX.')
+            st.download_button('CSV: динамічний профіль п.29',
+                data=dataframe_to_csv_bytes(p29),file_name='stage29_storage_verification.csv',
+                mime='text/csv')
