@@ -4053,6 +4053,71 @@ def calculate_construction_thermal_capacity_stage20(
 
 
 
+
+def save_validated_construction_stage20(
+    components_df: pd.DataFrame,
+    mass_mode: str,
+    *,
+    raw_geometry_df: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict[str, float | int | str]]:
+    """Validate first, then atomically save stage-20 inputs and outputs.
+
+    A button press alone is not a successful calculation. In particular,
+    stage 21 must never be told that the construction is ready until the
+    active-component mass and heat-capacity checks have succeeded.
+    """
+    checked_components = upgrade_stage20_components_for_linkage(
+        components_df
+    )
+    result, summary = calculate_construction_thermal_capacity_stage20(
+        checked_components
+    )
+
+    # A valid change in construction invalidates all stage-21-dependent
+    # calculations. Stages 21, 23 and 24 can then rebuild automatically
+    # during the ordinary Streamlit rerun.
+    dependent_keys = (
+        "heat_loss_profile",
+        "heat_loss_envelope",
+        "heat_loss_summary",
+        "heat_balance_profile",
+        "heat_balance_scenarios",
+        "heat_balance_ledger",
+        "heat_balance_summary",
+        "stage24_product_dynamic_profile",
+        "stage24_product_dynamic_summary",
+        "stage24_wall_dynamic_profile",
+        "stage24_wall_node_profile",
+        "stage24_wall_dynamic_summary",
+        "stage24_corrected_heat_balance_profile",
+        "stage24_corrected_heat_balance_scenarios",
+        "stage24_corrected_heat_balance_summary",
+    )
+    for key in dependent_keys:
+        st.session_state.pop(key, None)
+
+    if mass_mode == "Розрахувати масу за геометрією і густиною":
+        st.session_state["stage20_saved_geometry_components"] = (
+            checked_components.copy()
+        )
+        if raw_geometry_df is not None:
+            st.session_state["stage20_saved_geometry_components_raw"] = (
+                raw_geometry_df.copy()
+            )
+    else:
+        st.session_state["stage20_saved_direct_components"] = (
+            checked_components.copy()
+        )
+
+    st.session_state["stage20_saved_components_active"] = (
+        checked_components.copy()
+    )
+    st.session_state["stage20_saved_mass_mode"] = mass_mode
+    st.session_state["construction_thermal_capacity_components"] = result
+    st.session_state["construction_thermal_capacity_summary"] = summary
+    return result, summary
+
+
 def upgrade_stage20_components_for_linkage(
     df: pd.DataFrame,
 ) -> pd.DataFrame:
@@ -11895,8 +11960,13 @@ with tab_construction_heating:
         key="stage20_construction_mass_mode_v4",
     )
 
-    components20 = None
+    # Keep the last VALID saved construction available, even when the user
+    # switches between geometry-based and direct-mass input modes.
+    components20 = st.session_state.get(
+        "stage20_saved_components_active"
+    )
     stage20_saved_now = False
+    stage20_save_error = None
 
     if "dryer_geometry" in st.session_state:
         geometry20 = st.session_state["dryer_geometry"]
@@ -12135,23 +12205,16 @@ with tab_construction_heating:
                     ).fillna(0.0)
                 )
 
-                st.session_state[
-                    "stage20_saved_geometry_components_raw"
-                ] = geometry_editor20.copy()
-
-                st.session_state[
-                    "stage20_saved_geometry_components"
-                ] = geometry_saved20.copy()
-
-                st.session_state[
-                    "stage20_saved_components_active"
-                ] = geometry_saved20.copy()
-
-                st.session_state[
-                    "stage20_saved_mass_mode"
-                ] = construction_mass_mode
-
-                stage20_saved_now = True
+                try:
+                    save_validated_construction_stage20(
+                        geometry_saved20,
+                        construction_mass_mode,
+                        raw_geometry_df=geometry_editor20,
+                    )
+                except (ValueError, KeyError, TypeError) as exc:
+                    stage20_save_error = str(exc)
+                else:
+                    stage20_saved_now = True
 
             if (
                 st.session_state.get(
@@ -12283,19 +12346,15 @@ with tab_construction_heating:
                 )
             )
 
-            st.session_state[
-                "stage20_saved_direct_components"
-            ] = direct_saved20.copy()
-
-            st.session_state[
-                "stage20_saved_components_active"
-            ] = direct_saved20.copy()
-
-            st.session_state[
-                "stage20_saved_mass_mode"
-            ] = construction_mass_mode
-
-            stage20_saved_now = True
+            try:
+                save_validated_construction_stage20(
+                    direct_saved20,
+                    construction_mass_mode,
+                )
+            except (ValueError, KeyError, TypeError) as exc:
+                stage20_save_error = str(exc)
+            else:
+                stage20_saved_now = True
 
         if (
             st.session_state.get(
@@ -12313,10 +12372,31 @@ with tab_construction_heating:
                 )
             )
 
+    if stage20_save_error is not None:
+        st.error(
+            "Дані п.20 НЕ збережено: " + stage20_save_error
+        )
+        st.caption(
+            "Перевірте колонку «Враховувати» та додатні значення "
+            "маси (або A, δ, ρ) і питомої теплоємності cₚ "
+            "для кожного активного рядка."
+        )
+
     if stage20_saved_now:
         st.success(
-            "Дані п.20 збережено. П.21 автоматично використовуватиме "
-            "ті самі активні шари огородження."
+            "Дані п.20 перевірено, теплову ємність розраховано "
+            "та результати збережено для наступних етапів."
+        )
+
+    if (
+        components20 is not None
+        and st.session_state.get("stage20_saved_mass_mode")
+        != construction_mass_mode
+    ):
+        st.info(
+            "Спосіб введення змінено. Поки ви не збережете коректні "
+            "дані в новому режимі, розрахунок використовує "
+            "останню успішно збережену конструкцію."
         )
 
     if components20 is None:
@@ -12335,7 +12415,16 @@ with tab_construction_heating:
             )
 
         except Exception as exc:
-            st.warning(str(exc))
+            st.error(
+                "Розрахунок теплової ємності п.20 не виконано: "
+                + str(exc)
+            )
+            st.session_state.pop(
+                "construction_thermal_capacity_components", None
+            )
+            st.session_state.pop(
+                "construction_thermal_capacity_summary", None
+            )
 
         else:
             st.session_state[
@@ -12598,7 +12687,12 @@ with tab_heat_losses:
         not in st.session_state
     ):
         st.warning(
-            "Спочатку збережіть конструкцію у п.20."
+            "Немає розрахованих даних конструкції з п.20. "
+            "У вкладці «15. Конструкція і теплоємність» позначте "
+            "потрібні рядки «Враховувати», введіть ненульові "
+            "властивості та натисніть «Зберегти дані п.20». "
+            "Перевірте повідомлення про успішний РОЗРАХУНОК, "
+            "а не лише натискання кнопки."
         )
 
     elif "coupled_drying_profile" not in st.session_state:
