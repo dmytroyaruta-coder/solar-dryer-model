@@ -7726,7 +7726,8 @@ def stage26_upstream_fingerprint(state, latitude: float, longitude: float, step_
         'stage24_corrected_source_eps_100_kw','operating_mode')),
       ('stage25_collector_resource_profile',
        ('T2M','T2MDEW','collector_poa_global_w_m2')),
-      ('heat_loss_profile',('heat_loss_ua_total_w_k',)),
+      ('heat_loss_profile',('heat_loss_ua_total_w_k','h_outside_w_m2_k','heat_loss_ws10m_m_s')),
+      ('heat_loss_envelope',('assembly','area_m2','r_layers_m2_k_w')),
     )
     for state_key, columns in sources:
         frame=state[state_key]
@@ -7790,68 +7791,179 @@ def stage26_prepare_load_profile(
     surface_air_offset_k: float,
     night_min_air_c: float,
     air_changes_per_h: float,
+    envelope_assemblies: pd.DataFrame | None = None,
+    night_h_inside_w_m2_k: float = 2.5,
+    night_h_outside_min_w_m2_k: float = 5.0,
 ) -> tuple[pd.DataFrame, dict]:
-    """Часовий профіль теплової потреби з фізично оціненим нічним захистом.
+    """Етап 26: денна потреба з п.24 + окрема оцінка НІЧНОЇ теплопередачі.
 
-    Нічна температура точки роси тут оцінюється з T2MDEW NASA + ΔT сценарію,
-    а не з вимірювання RH у камері. Справжній захист вимагає датчика RH і
-    локальної температури найхолоднішої поверхні.
+    У п.21 heat_loss_ua_total_w_k розраховується тільки для інтервалів
+    активного сушіння, тобто вночі він обґрунтовано є NaN. Для ночі
+    використовуємо конструкцію огородження з п.20/21 і сценарну природну
+    конвекцію всередині камери. Зовнішню конвекцію беремо з п.21;
+    у штиль використовуємо нижню сценарну межу природної конвекції.
+
+    Це НЕ валідація захисту від конденсації: RH камери та T поверхонь
+    поки не вимірюються. h_in та h_out,min — проєктні припущення.
     """
     import numpy as np
+
     if recuperation_effectiveness not in (0.0, 0.5, 1.0):
         raise ValueError('У п.24 доступні сценарії рекуперації 0, 50, 100 %.')
     if night_mode not in ('Захист від конденсації', 'Без нічного теплопідтримання'):
         raise ValueError('Невідомий режим ночі.')
-    for item in (dewpoint_extra_k, night_margin_k, surface_air_offset_k,
-                 air_changes_per_h):
-        if item < 0: raise ValueError('Запаси температури й кратність повітрообміну мають бути невід’ємні.')
-    if not heat24.index.equals(collector25.index) or not heat24.index.equals(heatloss21.index):
+    for name, value in (
+        ('Поправка точки роси', dewpoint_extra_k),
+        ('Температурний запас', night_margin_k),
+        ('Поправка температури поверхні', surface_air_offset_k),
+        ('Кратність повітрообміну', air_changes_per_h),
+    ):
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f'{name}: потрібне скінченне невід’ємне значення.')
+    for name, value in (
+        ('Нічний h внутрішній', night_h_inside_w_m2_k),
+        ('Мінімальний нічний h зовнішній', night_h_outside_min_w_m2_k),
+    ):
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError(f'{name}: потрібне скінченне додатне значення.')
+    if not np.isfinite(night_min_air_c):
+        raise ValueError('Мінімальна нічна температура повинна бути скінченна.')
+
+    if (not heat24.index.equals(collector25.index)
+            or not heat24.index.equals(heatloss21.index)):
         raise ValueError('Часові індекси п.21, 24 і 25 різні. Перерахуй попередні етапи.')
     key = f'stage24_corrected_source_eps_{int(recuperation_effectiveness*100)}_kw'
-    required = [(heat24, {key,'operating_mode'}, '24'),
-                (collector25, {'collector_poa_global_w_m2','T2M','T2MDEW'},'25'),
-                (heatloss21, {'heat_loss_ua_total_w_k'}, '21')]
+    required = [
+        (heat24, {key,'operating_mode'}, '24'),
+        (collector25, {'collector_poa_global_w_m2','T2M','T2MDEW'}, '25'),
+        (heatloss21, {'heat_loss_ua_total_w_k'}, '21'),
+    ]
     for df, cols, name in required:
         missing = cols-set(df.columns)
-        if missing: raise ValueError(f'У п.{name} відсутні: '+', '.join(sorted(missing)))
+        if missing:
+            raise ValueError(f'У п.{name} відсутні: '+', '.join(sorted(missing)))
+
     result = pd.DataFrame(index=heat24.index)
     result['ambient_c'] = pd.to_numeric(collector25['T2M'], errors='coerce')
     result['ambient_dewpoint_c'] = pd.to_numeric(collector25['T2MDEW'], errors='coerce')
-    result['poa_w_m2'] = pd.to_numeric(collector25['collector_poa_global_w_m2'], errors='coerce').clip(lower=0)
-    result['envelope_ua_w_k'] = pd.to_numeric(heatloss21['heat_loss_ua_total_w_k'], errors='coerce').clip(lower=0)
+    result['poa_w_m2'] = pd.to_numeric(
+        collector25['collector_poa_global_w_m2'], errors='coerce').clip(lower=0)
+    result['envelope_ua_w_k'] = pd.to_numeric(
+        heatloss21['heat_loss_ua_total_w_k'], errors='coerce').clip(lower=0)
+    result['envelope_ua_origin'] = 'Етап 21: активне сушіння'
     is_night = heat24['operating_mode'].eq('Нічний режим')
     result['phase'] = 'Сушіння / теплопідтримання'
     result['operating_mode'] = heat24['operating_mode']
     result['required_drying_kw'] = pd.to_numeric(heat24[key], errors='coerce').clip(lower=0)
     result.loc[is_night, 'required_drying_kw'] = 0.0
-    t_dew_scenario = result['ambient_dewpoint_c'] + float(dewpoint_extra_k)
-    t_air_required = np.maximum(float(night_min_air_c),
-        t_dew_scenario + float(night_margin_k) + float(surface_air_offset_k))
-    result['night_setpoint_c'] = t_air_required
-    result['night_dewpoint_scenario_c'] = t_dew_scenario
-    dT = (t_air_required-result['ambient_c']).clip(lower=0.0)
-    v_chamber = float(geometry['chamber_volume_m3'])
-    # c_p=1.006 кДж/(кг·К), rho≈1.2 кг/м³; кратність обміну 1/год.
-    mdot_kg_s = 1.20*v_chamber*float(air_changes_per_h)/3600.0
-    q_infiltration_kw = mdot_kg_s*1.006*dT
-    q_envelope_kw = result['envelope_ua_w_k']*dT/1000.0
+    result['night_setpoint_c'] = np.nan
+    result['night_dewpoint_scenario_c'] = np.nan
     result['night_loss_envelope_kw'] = 0.0
     result['night_loss_air_exchange_kw'] = 0.0
     result['night_maintenance_kw'] = 0.0
-    if night_mode == 'Захист від конденсації':
-        result.loc[is_night,'night_loss_envelope_kw'] = q_envelope_kw.loc[is_night]
-        result.loc[is_night,'night_loss_air_exchange_kw'] = q_infiltration_kw.loc[is_night]
-        result.loc[is_night,'night_maintenance_kw'] = (q_envelope_kw+q_infiltration_kw).loc[is_night]
-    result['thermal_demand_kw'] = result['required_drying_kw'] + result['night_maintenance_kw']
-    if not np.isfinite(result[['ambient_c','poa_w_m2','thermal_demand_kw','night_setpoint_c']].to_numpy(dtype=float)).all():
-        raise ValueError('У п.26 виявлено NaN/Inf. Перевір NASA і результати п.21/24/25.')
-    dt_h = (result.index[1]-result.index[0]).total_seconds()/3600.0 if len(result)>1 else 1.0/6.0
+
+    def verify_finite(column: str, mask=None, display_name: str | None = None) -> None:
+        values = pd.to_numeric(result[column], errors='coerce')
+        if mask is None:
+            mask = pd.Series(True,index=result.index)
+        invalid = mask & ~pd.Series(np.isfinite(values.to_numpy(dtype=float)),index=result.index)
+        if invalid.any():
+            timestamps = ', '.join(map(str, result.index[invalid][:3].tolist()))
+            raise ValueError(
+                f'П.26: некоректний параметр «{display_name or column}» '
+                f'({int(invalid.sum())} інтервалів; перші: {timestamps}). '
+                'Перевір відповідні вихідні дані попереднього етапу.'
+            )
+
+    verify_finite('ambient_c',display_name='T2M NASA (етап 25)')
+    verify_finite('poa_w_m2',display_name='опромінення площини колектора (етап 25)')
+    verify_finite('required_drying_kw', ~is_night,
+                  display_name='потужність сушіння (етап 24)')
+
+    if night_mode == 'Захист від конденсації' and is_night.any():
+        verify_finite('ambient_dewpoint_c',is_night,
+                      display_name='T2MDEW NASA (ніч)')
+        if envelope_assemblies is None or envelope_assemblies.empty:
+            raise ValueError(
+                'Нічні UA неможливо визначити: немає складу вузлів огородження '
+                '(heat_loss_envelope з п.21). Повтори п.21 після п.20.'
+            )
+        cols = {'assembly','area_m2','r_layers_m2_k_w'}
+        if missing := cols-set(envelope_assemblies.columns):
+            raise ValueError('Для нічного UA у вузлах огородження відсутні: '
+                             + ', '.join(sorted(missing)))
+        env = envelope_assemblies.copy()
+        for c in ('area_m2','r_layers_m2_k_w'):
+            env[c] = pd.to_numeric(env[c],errors='coerce')
+        if (not np.isfinite(env[['area_m2','r_layers_m2_k_w']].to_numpy(dtype=float)).all()
+                or (env['area_m2']<=0).any() or (env['r_layers_m2_k_w']<0).any()):
+            raise ValueError('Некоректні площі або опори шарів конструкції з п.21.')
+
+        # h_out п.21 визначено за WS10M. У штиль формула примусової
+        # конвекції повертає NaN; це не означає нульової тепловіддачі.
+        # Якщо вітер пропущено в NASA, не підміняємо його константою.
+        ws = pd.to_numeric(heatloss21.get('heat_loss_ws10m_m_s',
+                           pd.Series(np.nan,index=result.index)), errors='coerce')
+        h_forced = pd.to_numeric(heatloss21.get('h_outside_w_m2_k',
+                           pd.Series(np.nan,index=result.index)),errors='coerce')
+        invalid_ws = is_night & (~pd.Series(np.isfinite(ws.to_numpy(dtype=float)),index=result.index)
+                                  | (ws<0))
+        if invalid_ws.any():
+            timestamps = ', '.join(map(str,result.index[invalid_ws][:3]))
+            raise ValueError('П.26: у п.21 відсутня/некоректна нічна WS10M NASA: '
+                             + timestamps)
+        invalid_h = is_night & (ws>0) & ~pd.Series(
+            np.isfinite(h_forced.to_numpy(dtype=float)),index=result.index)
+        if invalid_h.any():
+            timestamps=', '.join(map(str,result.index[invalid_h][:3]))
+            raise ValueError('П.26: не обчислено зовнішній h п.21 при додатному вітрі: '
+                             + timestamps)
+        # Сценарна нижня межа зовнішнього h; окремого обліку радіації немає.
+        h_out_night = h_forced.clip(lower=float(night_h_outside_min_w_m2_k))
+        h_out_night = h_out_night.where(ws>0,float(night_h_outside_min_w_m2_k))
+        h_out_night = h_out_night.loc[is_night]
+        ua_night = pd.Series(0.0,index=result.index[is_night],dtype=float)
+        for _, wall in env.iterrows():
+            resistance = (1.0/float(night_h_inside_w_m2_k)
+                          + float(wall['r_layers_m2_k_w']) + 1.0/h_out_night)
+            ua_night += float(wall['area_m2']) / resistance
+        result.loc[is_night,'envelope_ua_w_k'] = ua_night
+        result.loc[is_night,'envelope_ua_origin'] = 'Ніч: R шарів + сценарні h'
+        verify_finite('envelope_ua_w_k',is_night,display_name='нічний UA огородження')
+
+        tdp_night = result.loc[is_night,'ambient_dewpoint_c'] + float(dewpoint_extra_k)
+        setpoint_night = np.maximum(float(night_min_air_c),
+            tdp_night + float(night_margin_k) + float(surface_air_offset_k))
+        result.loc[is_night,'night_dewpoint_scenario_c'] = tdp_night
+        result.loc[is_night,'night_setpoint_c'] = setpoint_night
+        delta_t = (pd.Series(setpoint_night,index=result.index[is_night])
+                   - result.loc[is_night,'ambient_c']).clip(lower=0.0)
+        mdot_air_kg_s = (1.20 * float(geometry['chamber_volume_m3'])
+                          * float(air_changes_per_h)/3600.0)
+        result.loc[is_night,'night_loss_envelope_kw'] = (
+            ua_night*delta_t/1000.0)
+        result.loc[is_night,'night_loss_air_exchange_kw'] = (
+            mdot_air_kg_s*1.006*delta_t)
+        result.loc[is_night,'night_maintenance_kw'] = (
+            result.loc[is_night,'night_loss_envelope_kw']
+            + result.loc[is_night,'night_loss_air_exchange_kw'])
+
+    result['thermal_demand_kw'] = (
+        result['required_drying_kw']+result['night_maintenance_kw'])
+    verify_finite('thermal_demand_kw',display_name='повна теплова потреба')
+    dt_h = ((result.index[1]-result.index[0]).total_seconds()/3600.0
+            if len(result)>1 else 1.0/6.0)
     summary = {
       'day_heat_kwh':float(result['required_drying_kw'].sum()*dt_h),
       'night_heat_kwh':float(result['night_maintenance_kw'].sum()*dt_h),
       'total_heat_kwh':float(result['thermal_demand_kw'].sum()*dt_h),
       'peak_heat_kw':float(result['thermal_demand_kw'].max()),
       'night_hours':float(is_night.sum()*dt_h),
+      'night_mean_ua_w_k':(
+          float(result.loc[is_night,'envelope_ua_w_k'].mean())
+          if night_mode == 'Захист від конденсації' and is_night.any() else float('nan')),
+      'night_h_inside_assumed_w_m2_k':float(night_h_inside_w_m2_k),
+      'night_h_outside_min_assumed_w_m2_k':float(night_h_outside_min_w_m2_k),
       'night_dewpoint_basis':'NASA T2MDEW + сценарний запас; НЕ виміряна точка роси у камері',
       'night_control_limitation':'Стаціонарна оцінка; поверхневі T стінки, RH в камері, сорбція і нічна кінетика ще не спряжені',
     }
@@ -15485,10 +15597,24 @@ with tab_storage_load:
                 value=float(old26.get('min_temp',20.0)),step=1.0)
             air_changes=st.number_input('Нічний повітрообмін, 1/год (сценарій)',
                 min_value=0.0,value=float(old26.get('air_changes',0.1)),step=0.1)
+        with st.expander('Нічна тепловіддача огородження — сценарні припущення'):
+            hcol1,hcol2=st.columns(2)
+            with hcol1:
+                night_h_inside=st.number_input(
+                    'h внутрішній, природна конвекція, Вт/(м²·К)',
+                    min_value=0.1,value=float(old26.get('night_h_inside',2.5)),step=0.1)
+            with hcol2:
+                night_h_outside_min=st.number_input(
+                    'Мінімальний h зовнішній за штилю, Вт/(м²·К)',
+                    min_value=0.1,value=float(old26.get('night_h_outside_min',5.0)),step=0.1)
+            st.caption('П.21 містить UA лише для активного сушіння. Уночі UA ' 
+                       'обчислюється з конструкції огородження та h природної конвекції. '
+                       'Ці два h — сценарні оцінки; до валідації потрібно '
+                       'уточнити геометрію, орієнтацію поверхонь і променеві втрати.')
         submit26=st.form_submit_button('Обчислити етап 26 і перевірити передзаряд',type='primary',
             use_container_width=True)
     required26 = ['stage24_corrected_heat_balance_profile','stage25_collector_resource_profile',
-        'stage25_collector_parameters','heat_loss_profile','dryer_geometry']
+        'stage25_collector_parameters','heat_loss_profile','heat_loss_envelope','dryer_geometry']
     miss26=[k for k in required26 if k not in st.session_state]
     if miss26:
         st.info('Для етапу 26 завершити попередні етапи. Відсутні: '+', '.join(miss26))
@@ -15507,14 +15633,19 @@ with tab_storage_load:
         opts={'recup':rec_options[sel_rec], 'night_mode':night_mode,
               'precharge_days':int(precharge_days),'dew_extra':float(dew_extra),
               'margin':float(margin),'surface_offset':float(surface_offset),
-              'min_temp':float(min_temp),'air_changes':float(air_changes)}
+              'min_temp':float(min_temp),'air_changes':float(air_changes),
+              'night_h_inside':float(night_h_inside),
+              'night_h_outside_min':float(night_h_outside_min)}
         try:
             process26, summ26 = stage26_prepare_load_profile(
                 st.session_state['stage24_corrected_heat_balance_profile'],
                 st.session_state['stage25_collector_resource_profile'],
                 st.session_state['heat_loss_profile'],st.session_state['dryer_geometry'],
                 opts['recup'],opts['night_mode'],opts['dew_extra'],opts['margin'],
-                opts['surface_offset'],opts['min_temp'],opts['air_changes'])
+                opts['surface_offset'],opts['min_temp'],opts['air_changes'],
+                envelope_assemblies=st.session_state['heat_loss_envelope'],
+                night_h_inside_w_m2_k=opts['night_h_inside'],
+                night_h_outside_min_w_m2_k=opts['night_h_outside_min'])
             before26=stage26_build_precharge_profile(
                 process_start=process26.index[0],precharge_days=opts['precharge_days'],
                 latitude=float(latitude),longitude=float(longitude),
@@ -15541,6 +15672,9 @@ with tab_storage_load:
         c2.metric('Нічне теплопідтримання',f"{s26['night_heat_kwh']:.2f} кВт·год")
         c3.metric('Загальна теплова потреба',f"{s26['total_heat_kwh']:.2f} кВт·год")
         c4.metric('Пікова потреба',f"{s26['peak_heat_kw']:.2f} кВт")
+        if s26['night_hours'] > 0 and s26['night_heat_kwh'] > 0:
+            st.caption(f"Розрахунковий нічний UA: {s26['night_mean_ua_w_k']:.2f} Вт/К. "
+                       'Це сценарна оцінка, а не результат вимірювань.')
         st.line_chart(p26[['required_drying_kw','night_maintenance_kw','thermal_demand_kw']].rename(
             columns={'required_drying_kw':'Сушіння, кВт',
                      'night_maintenance_kw':'Нічний захист, кВт',
