@@ -14188,7 +14188,7 @@ with tab_construction_heating:
     st.caption(
         "Усі поля знаходяться у формі: зміни застосовуються лише "
         "після натискання «Зберегти дані п.20». "
-        "Десятковий роздільник — крапка."
+        "Дробові числа в таблиці вводяться із комою (браузер українською); із крапкою залишиться попереднє значення."
     )
 
     construction_mass_mode = st.radio(
@@ -16601,7 +16601,7 @@ with tab_solar_collector:
             "кнопки «Зберегти параметри п.25». "
             "η₀, a₁ та a₂ потрібно брати з паспорта або сертифіката "
             "конкретного колектора для тієї самої базової площі, "
-            "що використовується в розрахунку."
+            "що використовується в розрахунку. Дробові числа в таблиці вводяться із комою (браузер українською); із крапкою залишиться попереднє значення."
         )
 
         default_collector25 = pd.DataFrame(
@@ -17306,7 +17306,7 @@ with tab_storage_material:
     st.caption('Задаються ТІЛЬКИ теплофізичні властивості вибраного матеріалу та проєктні '
                'обмеження. Об’єм води, маса PCM, UA бака і UA вода–PCM НЕ вводяться: '
                'вони обчислюються на етапі 28 для кожного кандидата.')
-    st.latex(r'T_{cut}=T_{dry}+\Delta T_{HX,min},\quad'
+    st.latex(r'T_{cut}=T_{dry}+\Delta T_{HX,min},\quad '
              r'E_{w}=\frac{\rho_wV_wc_w(T_{max}-T_{cut})}{3600}')
     st.latex(r'E_{pcm}=\frac{m_{pcm}\,[h(T_{max})-h(T_{cut})]}{3600}')
     default27={
@@ -17444,7 +17444,7 @@ with tab_storage_sizing:
               'Результат без попереднього заряду може бути: «фізично неможливо».')
     st.latex(r'E_{def,max}=\max_{i\le j}\sum_{k=i}^{j}'
              r'[\dot Q_{load,k}-\dot Q_{col,ref,k}]\Delta t')
-    st.latex(r'E_{design}=K_{res}E_{def,max}/\eta_{use},\quad'
+    st.latex(r'E_{design}=K_{res}E_{def,max}/\eta_{use},\quad '
              r'V_w=\max(V_{w,min},(1-s)E_{design}/e_w),\;'
              r'm_{pcm}=sE_{design}/e_{pcm}')
     if not all(k in st.session_state for k in ('stage26_load_profile','stage27_design_cfg',
