@@ -7419,6 +7419,7 @@ def calculate_collector_useful_power_stage25(
     a2_w_m2_k2: float,
     inlet_fluid_temperature_c,
     collector_area_m2: float | None = None,
+    fluid_rise_k: float = 0.0,
 ) -> tuple[pd.DataFrame, dict[str, float | str]]:
     """
     Корисна теплова потужність плоского рідинного колектора
@@ -7428,16 +7429,19 @@ def calculate_collector_useful_power_stage25(
 
         q_u = max[
             eta0 * G_POA
-            - a1 * (T_i - T_a)
-            - a2 * (T_i - T_a)^2,
+            - a1 * (T_m - T_a)
+            - a2 * (T_m - T_a)^2,
             0
-        ]
+        ],   T_m = T_i + dT_col/2
 
     де:
       eta0 — оптичний ККД за нульової різниці температур;
       a1 — лінійний коефіцієнт теплових втрат, Вт/(м²·К);
       a2 — квадратичний коефіцієнт, Вт/(м²·К²);
+      T_m — середня температура теплоносія в колекторі, °C
+            (за ISO 9806 a1 та a2 віднесені саме до неї);
       T_i — температура теплоносія на вході в колектор, °C;
+      dT_col — підігрів теплоносія в колекторі, К (сценарне припущення);
       T_a — температура зовнішнього повітря, °C;
       G_POA — опромінення в площині колектора, Вт/м².
 
@@ -7488,6 +7492,11 @@ def calculate_collector_useful_power_stage25(
             "a2 не може бути від'ємним."
         )
 
+    if float(fluid_rise_k) < 0:
+        raise ValueError(
+            "Підігрів теплоносія ΔTcol не може бути від'ємним."
+        )
+
     result = collector_resource_df.copy()
 
     if isinstance(
@@ -7521,8 +7530,10 @@ def calculate_collector_useful_power_stage25(
         errors="coerce",
     ).clip(lower=0.0)
 
+    t_mean = t_in + float(fluid_rise_k) / 2.0
+
     delta_t_k = (
-        t_in
+        t_mean
         - t_amb
     )
 
@@ -7570,6 +7581,10 @@ def calculate_collector_useful_power_stage25(
     result[
         "collector_inlet_fluid_temp_c"
     ] = t_in
+
+    result[
+        "collector_mean_fluid_temp_c"
+    ] = t_mean
 
     result[
         "collector_delta_t_k"
@@ -7682,6 +7697,9 @@ def calculate_collector_useful_power_stage25(
         ),
         "a2_w_m2_k2": float(
             a2_w_m2_k2
+        ),
+        "fluid_rise_k": float(
+            fluid_rise_k
         ),
         "total_specific_energy_kwh_m2": (
             total_specific_energy_kwh_m2
@@ -7999,6 +8017,9 @@ def stage26_build_precharge_profile(
     result['ambient_c'] = solar['T2M']
     result['poa_w_m2'] = solar['collector_poa_global_w_m2'].clip(lower=0)
     result['thermal_demand_kw'] = 0.0
+    # Складові потрібні етапу 32, якщо нахил ФЕМ відрізняється від нахилу колектора.
+    for col in ('ALLSKY_SFC_SW_DWN','ALLSKY_SFC_SW_DNI','ALLSKY_SFC_SW_DIFF'):
+        result[col] = pd.to_numeric(solar[col], errors='coerce')
     result['phase'] = 'Попередній заряд'
     result['operating_mode'] = 'Попередній заряд'
     if not result[['ambient_c','poa_w_m2']].notna().all().all():
@@ -8016,6 +8037,8 @@ def stage27_validate_design(cfg: dict) -> None:
         if not float(cfg[k])>0: raise ValueError(f'{k}: потрібне додатне значення.')
     if not float(cfg['pcm_liquidus_c'])>float(cfg['pcm_solidus_c']):
         raise ValueError('T кінця плавлення PCM має перевищувати T початку.')
+    if not float(cfg['hx_design_approach_k']) >= float(cfg['hx_min_approach_k']):
+        raise ValueError('Розрахунковий напір HX має бути не меншим за мінімальний.')
     if not 0 < float(cfg['pcm_packing_fraction']) <= 1:
         raise ValueError('Частка PCM у капсулах повинна бути у (0;1].')
     if not 0 <= float(cfg['tank_freeboard_fraction']) < .3:
@@ -8059,7 +8082,9 @@ def stage27_derive_geometry_and_transfer(
         + float(cfg['pcm_plate_thickness_m'])/(4*float(cfg['pcm_conductivity_w_m_k'])))
     ua_pcm = a_pcm/r_pcm if pcm_mass_kg>0 else 0.0
     t_cut = float(cfg['drying_air_c']) + float(cfg['hx_min_approach_k'])
-    ua_hx_design = (float(peak_heat_kw)*1000.0/float(cfg['hx_min_approach_k'])
+    # UA_HX підібрано на пікову потребу за РОЗРАХУНКОВОГО напору. Якщо бак
+    # холодніший за T_повітря + цей напір, теплообмінник обмежує потужність.
+    ua_hx_design = (float(peak_heat_kw)*1000.0/float(cfg['hx_design_approach_k'])
                     if peak_heat_kw>0 else 0.0)
     bi_pcm = float(cfg['pcm_water_h_w_m2_k'])*float(cfg['pcm_plate_thickness_m'])/(2*float(cfg['pcm_conductivity_w_m_k']))
     return dict(tank_internal_volume_m3=gross_volume, tank_diameter_m=d,
@@ -8122,7 +8147,8 @@ def stage28_preliminary_energy_target(
 
 
 def stage28_collector_specific_w_m2(g, t_a, t_i, cp, threshold):
-    dt=t_i-t_a
+    # ISO 9806: a1, a2 віднесені до середньої T теплоносія Tm = Ti + dTcol/2.
+    dt=t_i+float(cp['fluid_rise_k'])/2.0-t_a
     specific=(float(cp['eta0'])*max(0.0,g)-float(cp['a1_w_m2_k'])*dt
               -float(cp['a2_w_m2_k2'])*dt*dt)
     return max(0.0,specific) if specific>=threshold and g>0 else 0.0
@@ -8142,8 +8168,12 @@ def simulate_stage29_tank(
 
     Не має довільного початкового 100 % SOC: за замовчуванням Tвода=Tpcm=Tзовн
     на початку наданого профілю. Відомий виміряний початковий стан — явний сценарій.
-    Динамічна теплова потужність: Q_HX <= UA_HX max(Twater - Tair_dry,0).
-    UA_HX оцінюється від потрібного піку, остаточне визначення — наступний етап.
+    Динамічна теплова потужність: Q_HX <= UA_HX max(Twater - Tair_req,0), де
+    Tair_req — T сушіння вдень або нічна уставка камери (п.26) вночі.
+    Віддача припиняється за Twater <= Tair_req + мінімальний напір HX.
+    SOC завжди відлічується від денної Tcut, тому вночі може бути 0 %, коли бак
+    ще здатний підтримувати нижчу нічну температуру.
+    UA_HX: пікова потреба / розрахунковий напір; остаточно — наступний етап.
     """
     import math
     import numpy as np
@@ -8182,6 +8212,8 @@ def simulate_stage29_tank(
     charge_kwh=delivered_kwh=demand_kwh=loss_kwh=curtailed_kwh=0.0
     charge_pre_kwh=0.0
     balance_peak=0.0
+    hx_limited_h=0.0
+    has_setpoint='night_setpoint_c' in combined_input.columns
     start_process_e=None
     water_at_process_start=None
     records=[]
@@ -8191,6 +8223,11 @@ def simulate_stage29_tank(
             start_process_e=e_kwh(); water_at_process_start=tw
         t_a=float(row['ambient_c']); g=float(row['poa_w_m2'])
         demand=float(row['thermal_demand_kw']) if not precharge else 0.0
+        # Потрібна T повітря: вночі — уставка п.26, в інших інтервалах — T сушіння.
+        t_air=float(cfg['drying_air_c'])
+        if has_setpoint and np.isfinite(float(row['night_setpoint_c'])):
+            t_air=float(row['night_setpoint_c'])
+        tcut_row=t_air+float(cfg['hx_min_approach_k'])
         acc_ch=acc_dlv=acc_los=acc_pcm=acc_cur=0.0
         e_start=e_kwh()
         for _ in range(count):
@@ -8205,16 +8242,17 @@ def simulate_stage29_tank(
             else:
                 qpcm=0.0
             # Обмеження теплообмінника за температурним напором, кВт.
-            qhx_max=(geom['hx_ua_w_k']/1000.0*max(0.0,tw-float(cfg['drying_air_c'])))
+            qhx_max=(geom['hx_ua_w_k']/1000.0*max(0.0,tw-t_air))
             qdeliver=0.0
-            if tw>tcut+1e-9 and not precharge:
+            if tw>tcut_row+1e-9 and not precharge:
                 qdeliver=min(demand,qhx_max,
-                    max(0.0,cw*(tw-tcut)/dts+qcol-qloss-qpcm))
+                    max(0.0,cw*(tw-tcut_row)/dts+qcol-qloss-qpcm))
+                if qhx_max<demand-1e-9: hx_limited_h+=dts/3600.0
             # Прийнятна потужність колектора з умови Tmax.
             qaccept=max(0.0,cw*max(0.0,tmax-tw)/dts+qloss+qpcm+qdeliver)
             qcharge=min(qcol,qaccept)
             if qdeliver>0:
-                qdeliver=min(qdeliver,max(0.0,cw*max(0.0,tw-tcut)/dts+qcharge-qloss-qpcm))
+                qdeliver=min(qdeliver,max(0.0,cw*max(0.0,tw-tcut_row)/dts+qcharge-qloss-qpcm))
             tw+=(qcharge-qdeliver-qloss-qpcm)*dts/cw
             hp+=qpcm*dts
             if pcm_mass_kg>0: tp=pcm_temperature_from_h_stage27(hp/pcm_mass_kg,cfg)
@@ -8241,6 +8279,8 @@ def simulate_stage29_tank(
             'stage29_collector_charge_kw':acc_ch*3600/dt_total_s,
             'stage29_to_dryer_kw':acc_dlv*3600/dt_total_s,
             'stage29_demand_kw':demand,
+            'stage29_required_air_c':t_air,
+            'stage29_cutoff_c':tcut_row,
             'stage29_deficit_kw':max(0.,demand-acc_dlv*3600/dt_total_s),
             'stage29_tank_loss_kw':acc_los*3600/dt_total_s,
             'stage29_pcm_transfer_kw':acc_pcm*3600/dt_total_s,
@@ -8268,6 +8308,7 @@ def simulate_stage29_tank(
         final_water_c=tw,final_pcm_c=tp,final_energy_above_cut_kwh=e_kwh(),
         energy_balance_residual_kwh=e_kwh()-start_e-charge_kwh+delivered_kwh+loss_kwh,
         max_step_balance_residual_kwh=balance_peak,
+        hx_limited_hours=float(hx_limited_h),
         pcm_lumped_validity_warning=bool(geom['pcm_biot']>0.1),
         # Запас на старті НЕ прирівнюється до безкоштовного енергопостачання.
         initial_energy_is_input=measured_initial_c is not None,
@@ -8362,6 +8403,1544 @@ def dataframe_to_csv_bytes(df: pd.DataFrame) -> bytes:
     ).encode("utf-8-sig")
 
 
+# ============================================================================
+# ЕТАПИ 30–46. ТЕПЛООБМІННИК, АЕРОДИНАМІКА, ЕЛЕКТРИКА, КЕРУВАННЯ,
+# СПРЯЖЕНА МОДЕЛЬ, ПОКАЗНИКИ, ЕКСЕРГІЯ, ОПТИМІЗАЦІЯ, ВАЛІДАЦІЯ
+# ============================================================================
+# Реєстр припущень. Кожне значення можна змінити у вкладці свого етапу.
+# Формат: ключ: (етап, назва, значення, мін., макс., крок, пояснення/походження)
+STAGE30_PARAMS = {
+    'hx_u': (30, 'Коефіцієнт теплопередачі ребристого HX U, Вт/(м²·К)', 35.0, 5.0, 100.0, 1.0,
+             'Припущення в межах 25–50 Вт/(м²·К) для води в ребристих трубах і повітря (Bergman et al. [7], табл. типових U).'),
+    'hx_dtw': (30, 'Охолодження води в HX ΔTв, К', 5.0, 1.0, 20.0, 0.5, 'Припущення; визначає витрату води через HX.'),
+    'hx_reserve': (30, 'Запас потужності HX, –', 1.15, 1.0, 2.0, 0.05, 'Припущення.'),
+    'bulk_ref': (31, 'Насипна густина зерна для товщини шару, кг/м³', 782.46, 300.0, 900.0, 1.0,
+                 'Ramaj et al. (2022), cv. Pionier — те саме значення, що контрольне на етапі 24.'),
+    'mesh_zeta': (31, 'Опір сітки лотка ζс, –', 2.0, 0.0, 50.0, 0.5, 'Припущення; уточнити за паспортом сітки.'),
+    'dp_hx': (31, 'Опір HX по повітрю, Па', 30.0, 0.0, 500.0, 5.0, 'Припущення за розрахункової витрати.'),
+    'dp_rec': (31, 'Опір рекуператора, один канал, Па', 60.0, 0.0, 500.0, 5.0, 'Припущення; враховується двічі (два канали).'),
+    'duct_len': (31, 'Сумарна довжина повітропроводів, м', 4.0, 0.0, 50.0, 0.5, 'Припущення.'),
+    'duct_zeta': (31, 'Сума місцевих опорів повітропроводів Σζ, –', 4.0, 0.0, 50.0, 0.5, 'Припущення.'),
+    'duct_vmax': (31, 'Допустима швидкість у повітропроводі, м/с', 4.0, 1.0, 12.0, 0.5, 'Припущення; визначає діаметр.'),
+    'dp_reserve': (31, 'Запас за тиском, –', 1.15, 1.0, 2.0, 0.05, 'Припущення.'),
+    'fan_eff': (31, 'Повний ККД вентилятора з двигуном, –', 0.35, 0.05, 0.9, 0.05, 'Припущення для малого вентилятора.'),
+    'pipe_len': (31, 'Довжина трубопроводів одного контуру, м', 15.0, 1.0, 200.0, 1.0, 'Припущення.'),
+    'pipe_zeta': (31, 'Сума місцевих опорів контуру Σζ, –', 15.0, 0.0, 100.0, 1.0, 'Припущення (клапани, відводи).'),
+    'pipe_vmax': (31, 'Допустима швидкість води, м/с', 0.8, 0.1, 3.0, 0.1, 'Припущення; визначає діаметр труби.'),
+    'dp_col': (31, 'Опір поля колекторів, кПа', 8.0, 0.0, 100.0, 1.0, 'Припущення; уточнити за паспортом.'),
+    'dp_hxw': (31, 'Опір HX по воді, кПа', 10.0, 0.0, 100.0, 1.0, 'Припущення; уточнити за паспортом.'),
+    'pump_eff': (31, 'Повний ККД насоса, –', 0.20, 0.02, 0.8, 0.02, 'Припущення для малого циркуляційного насоса.'),
+    'pv_tilt': (32, 'Нахил ФЕМ, °', 40.0, 0.0, 90.0, 1.0, 'Прийнято як у колектора; можна змінити.'),
+    'pv_az': (32, 'Азимут ФЕМ, °', 180.0, 0.0, 360.0, 1.0, '180° — південь.'),
+    'pv_gamma': (32, 'Температурний коефіцієнт потужності γ, %/К', -0.35, -0.6, 0.0, 0.01, 'Припущення; узяти з паспорта ФЕМ.'),
+    'pv_noct': (32, 'NOCT, °C', 45.0, 30.0, 60.0, 1.0, 'Припущення; узяти з паспорта ФЕМ.'),
+    'pv_sys': (32, 'ККД DC-тракту (перетворювач, кабелі, забруднення), –', 0.88, 0.5, 1.0, 0.01, 'Припущення.'),
+    'pv_eta': (32, 'ККД ФЕМ за STC, –', 0.20, 0.05, 0.30, 0.01, 'Припущення; потрібен для площі та ексергії.'),
+    'pv_module_w': (32, 'Потужність одного ФЕМ, Вт', 100.0, 10.0, 800.0, 10.0, 'Припущення; крок підбору.'),
+    'p_ctrl': (33, 'Контролер, датчики, клапани, Вт', 8.0, 0.0, 200.0, 1.0, 'Припущення; споживання постійне.'),
+    'bat_eta': (34, 'ККД заряду та ККД розряду АКБ, –', 0.95, 0.5, 1.0, 0.01, 'Припущення (LiFePO₄); застосовується двічі.'),
+    'bat_dod': (34, 'Допустима глибина розряду, –', 0.80, 0.1, 1.0, 0.05, 'Припущення.'),
+    'bat_c': (34, 'Допустимий струм, C', 0.5, 0.05, 3.0, 0.05, 'Припущення.'),
+    'bat_v': (34, 'Напруга шини постійного струму, В', 24.0, 12.0, 400.0, 12.0, 'Припущення.'),
+    'bat_autonomy': (34, 'Автономна робота вентилятора й насосів, год', 4.0, 0.0, 48.0, 0.5, 'Припущення; визначає ємність АКБ.'),
+    'bat_soc0': (34, 'SOC АКБ на початку ряду, %', 50.0, 0.0, 100.0, 5.0, 'Припущення для початку попереднього заряду.'),
+    'ten_lead': (35, 'Випередження підігріву ТЕН, год', 6.0, 0.0, 24.0, 1.0, 'За скільки годин до сушіння дозволено ТЕН.'),
+    'ten_soc': (35, 'Мінімальний SOC АКБ для ТЕН, %', 60.0, 0.0, 100.0, 5.0, 'Нижче цієї межі заряд АКБ бережеться для вентилятора.'),
+    'full_hyst': (35, 'Повторний пуск колектора після заповнення бака, К нижче Tmax', 3.0, 0.5, 20.0, 0.5, 'Припущення; зменшує роботу насоса, коли бак повний.'),
+    'ten_cover': (39, 'Частка теплоти партії, яку має дати ТЕН за час випередження, –', 1.0, 0.0, 1.0, 0.1, 'Визначає лише потужність ТЕН; енергію обмежують ФЕМ та АКБ.'),
+    'design_sun': (39, 'Розрахункова погода: частка фактичного випромінювання, –', 0.5, 0.05, 1.0, 0.05, 'Припущення; за нею підбираються бак, ФЕМ, АКБ і площа колектора. 1,0 — фактична погода.'),
+    'cloud': (39, 'Похмурий сценарій: частка фактичного випромінювання, –', 0.25, 0.0, 1.0, 0.05, 'Припущення для перевірки резерву.'),
+    'vent_ach': (36, 'Кратність примусового провітрювання вночі, 1/год', 5.0, 0.0, 50.0, 1.0, 'Припущення.'),
+    'vent_w': (36, 'Потужність вентилятора під час провітрювання, Вт', 10.0, 0.0, 200.0, 1.0, 'Припущення.'),
+    'hx_nat': (36, 'Частка UA HX без вентилятора, –', 0.10, 0.0, 1.0, 0.05, 'Припущення для природної конвекції.'),
+}
+
+
+def stage30_default_params() -> dict:
+    return {k: v[2] for k, v in STAGE30_PARAMS.items()}
+
+
+def moist_psat(t):
+    """Тиск насичення, кПа (формула 9.1)."""
+    import math
+    return 0.61094 * math.exp(17.625 * t / (t + 243.04))
+
+
+def moist_w(t, rh_pct, p):
+    pv = rh_pct / 100.0 * moist_psat(t)
+    return 0.621945 * pv / (p - pv)
+
+
+def moist_rh(t, w, p):
+    return 100.0 * w * p / (0.621945 + w) / moist_psat(t)
+
+
+def moist_tdp(w, p):
+    import math
+    g = math.log(max(w, 1e-6) * p / (0.621945 + max(w, 1e-6)) / 0.61094)
+    return 243.04 * g / (17.625 - g)
+
+
+def oswin_water_activity(x_db, t):
+    """Обернена формула 13.1: рівноважна відносна вологість повітря над зерном, частка."""
+    base = max(1e-9, 0.129 - 6.46e-4 * t)
+    r = (max(x_db, 1e-9) / base) ** 2.944
+    return r / (1.0 + r)
+
+
+def air_exergy_kj_kg(t_c, w, t0_c, w0):
+    """Питома фізична й хімічна ексергія вологого повітря, кДж/кг с.п. (без тиску)."""
+    import math
+    t, t0 = t_c + 273.15, t0_c + 273.15
+    a, a0 = 1.0 + 1.608 * w, 1.0 + 1.608 * w0
+    return ((1.006 + 1.86 * w) * (t - t0 - t0 * math.log(t / t0))
+            + 0.287 * t0 * (a * math.log(a0 / a) + 1.608 * w * math.log(w / w0)))
+
+
+# ---- Етап 30 ---------------------------------------------------------------
+def crossflow_effectiveness(ntu: float, cr: float) -> float:
+    """ε–NTU, перехресна течія, обидва потоки не перемішуються."""
+    import math
+    if ntu <= 0:
+        return 0.0
+    if cr < 1e-6:
+        return 1.0 - math.exp(-ntu)
+    return 1.0 - math.exp(ntu ** 0.22 / cr * (math.exp(-cr * ntu ** 0.78) - 1.0))
+
+
+def stage30_size_heat_exchanger(q_kw, mda, w, t_air_in, t_air_out, t_water_in, p) -> dict:
+    """Етап 30: UA, площа та витрата води HX за ε–NTU з перевіркою через LMTD."""
+    import math
+    if not t_water_in > t_air_out > t_air_in:
+        raise ValueError('HX: потрібно Tводи > Tпов,вих > Tпов,вх.')
+    q = q_kw * p['hx_reserve']
+    c_air = mda * (1.006 + 1.86 * w)
+    c_w = q / p['hx_dtw']
+    cmin, cmax = min(c_air, c_w), max(c_air, c_w)
+    eps_req = q / (cmin * (t_water_in - t_air_in))
+    if eps_req >= 0.98:
+        raise ValueError(f'HX неможливий: потрібна ефективність {eps_req:.2f}. Збільш розрахунковий напір HX у п.27 '
+                         'або зменш охолодження води ΔTв.')
+    lo, hi = 0.0, 50.0
+    if crossflow_effectiveness(hi, cmin / cmax) < eps_req:
+        raise ValueError('HX: потрібна ефективність недосяжна для перехресної течії.')
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if crossflow_effectiveness(mid, cmin / cmax) < eps_req:
+            lo = mid
+        else:
+            hi = mid
+    ntu = 0.5 * (lo + hi)
+    ua = ntu * cmin * 1000.0
+    t_air_out_r = t_air_in + q / c_air
+    t_w_out = t_water_in - p['hx_dtw']
+    d1, d2 = t_water_in - t_air_out_r, t_w_out - t_air_in
+    lmtd = (d1 - d2) / math.log(d1 / d2) if abs(d1 - d2) > 1e-9 else d1
+    return dict(q_design_kw=q, c_air_kw_k=c_air, c_water_kw_k=c_w, water_kg_s=c_w / 4.186, eps_design=eps_req,
+                ntu=ntu, ua_w_k=ua, area_m2=ua / p['hx_u'], lmtd_k=lmtd, lmtd_f=q * 1000.0 / (ua * lmtd),
+                t_water_in_c=t_water_in, t_water_out_c=t_w_out, t_air_in_c=t_air_in, t_air_out_c=t_air_out_r)
+
+
+# ---- Етап 31 ---------------------------------------------------------------
+STAGE31_DUCTS_MM = (100, 125, 160, 200, 250, 315, 400, 500, 630)
+STAGE31_PIPES_MM = (8, 10, 13, 16, 20, 26, 33, 40, 50)
+
+
+def friction_factor(re, rel_roughness):
+    """Коефіцієнт тертя Дарсі: ламінарний режим або Swamee–Jain."""
+    import math
+    if re <= 0:
+        return 0.0
+    if re < 2300:
+        return 64.0 / re
+    return 0.25 / math.log10(rel_roughness / 3.7 + 5.74 / re ** 0.9) ** 2
+
+
+def stage31_bed_pressure_gradient(v: float) -> tuple[float, float]:
+    """Па/м зернового шару: ASABE D272.3 (пшениця) та Ergun (контроль)."""
+    import math
+    d272 = 2.70e4 * v * v / math.log(1.0 + 8.77 * v)
+    mu, rho, d, e = 1.90e-5, 1.12, 0.00449, 0.421
+    ergun = 150 * mu * v * (1 - e) ** 2 / (e ** 3 * d * d) + 1.75 * rho * v * v * (1 - e) / (e ** 3 * d)
+    return d272, ergun
+
+
+def stage31_aerodynamics(v, area_path, paths, mass_kg, drying_area, trays, t_out, p) -> dict:
+    """Етап 31А: повний опір повітряного тракту й потужність єдиного вентилятора на виході."""
+    import math
+    rho = 1.12
+    flow = v * area_path * paths
+    layer = mass_kg / (p['bulk_ref'] * drying_area)
+    in_series = max(1.0, trays / paths)
+    grad, ergun = stage31_bed_pressure_gradient(v)
+    dp_bed = grad * layer * in_series
+    dp_mesh = p['mesh_zeta'] * rho * v * v / 2 * in_series
+    d_need = math.sqrt(4 * flow / (math.pi * p['duct_vmax']))
+    d = next((x / 1000 for x in STAGE31_DUCTS_MM if x / 1000 >= d_need - 1e-9), STAGE31_DUCTS_MM[-1] / 1000)
+    vd = 4 * flow / (math.pi * d * d)
+    f = friction_factor(rho * vd * d / 1.9e-5, 0.00015 / d)
+    dp_duct = (f * p['duct_len'] / d + p['duct_zeta']) * rho * vd * vd / 2
+    parts = {'Шар зерна (ASABE D272.3)': dp_bed, 'Сітки лотків': dp_mesh, 'Теплообмінник': p['dp_hx'],
+             'Рекуператор, два канали': 2 * p['dp_rec'], 'Повітропроводи': dp_duct}
+    total = sum(parts.values())
+    return dict(flow_m3_s=flow, flow_m3_h=flow * 3600, layer_real_m=layer, layers_in_series=in_series, dp_parts_pa=parts,
+                dp_total_pa=total, dp_design_pa=total * p['dp_reserve'], bed_grad_pa_m=grad, bed_ergun_pa_m=ergun,
+                bed_in_range=v <= 0.203, duct_d_m=d, duct_v_m_s=vd,
+                fan_w=flow * total * p['dp_reserve'] / p['fan_eff'])
+
+
+def stage31_hydraulics(flow_kg_s, dp_equipment_kpa, p) -> dict:
+    """Етап 31Б: діаметр труби, втрати тиску й потужність насоса одного контуру."""
+    import math
+    rho, mu = 985.0, 5.0e-4
+    q = flow_kg_s / rho
+    d_need = math.sqrt(4 * q / (math.pi * p['pipe_vmax']))
+    d = next((x / 1000 for x in STAGE31_PIPES_MM if x / 1000 >= d_need - 1e-9), STAGE31_PIPES_MM[-1] / 1000)
+    vel = 4 * q / (math.pi * d * d)
+    re = rho * vel * d / mu
+    f = friction_factor(re, 1.5e-6 / d)
+    dp = (f * p['pipe_len'] / d + p['pipe_zeta']) * rho * vel * vel / 2 / 1000 + dp_equipment_kpa
+    return dict(flow_kg_s=flow_kg_s, flow_l_h=q * 3.6e6, pipe_d_mm=d * 1000, velocity_m_s=vel, reynolds=re,
+                dp_kpa=dp, head_m=dp * 1000 / rho / 9.81, pump_w=q * dp * 1000 / p['pump_eff'])
+
+
+# ---- Етапи 32 і 34 ----------------------------------------------------------
+def stage32_pv_specific_power(g_poa, t_amb, p) -> float:
+    """кВт на 1 кВт(пік): NOCT-модель температури елемента."""
+    if g_poa <= 0:
+        return 0.0
+    tc = t_amb + (p['pv_noct'] - 20.0) / 800.0 * g_poa
+    return max(0.0, g_poa / 1000.0 * (1 + p['pv_gamma'] / 100.0 * (tc - 25.0)) * p['pv_sys'])
+
+
+def stage34_battery_run(load_kw, pv1_kw, pv_kwp, bat_kwh, dt_h, p) -> dict:
+    """Окремий баланс шини постійного струму для підбору ФЕМ та АКБ."""
+    emin = bat_kwh * (1 - p['bat_dod'])
+    e = max(emin, bat_kwh * p['bat_soc0'] / 100)
+    unmet = curtailed = 0.0
+    soc = []
+    for ld, s in zip(load_kw, pv1_kw):
+        net = s * pv_kwp - ld
+        if net >= 0:
+            ch = min(net, p['bat_c'] * bat_kwh, (bat_kwh - e) / (p['bat_eta'] * dt_h))
+            e += ch * p['bat_eta'] * dt_h
+            curtailed += (net - ch) * dt_h
+        else:
+            ds = min(-net, p['bat_c'] * bat_kwh, max(0.0, (e - emin) * p['bat_eta'] / dt_h))
+            e -= ds / p['bat_eta'] * dt_h
+            unmet += (-net - ds) * dt_h
+        soc.append(100 * e / bat_kwh)
+    return dict(unmet_kwh=unmet, curtailed_kwh=curtailed, soc=soc, min_soc=min(soc))
+
+
+STAGE34_BATTERIES_KWH = (0.15, 0.3, 0.6, 1.2, 1.8, 2.4, 3.6, 5.0, 7.5, 10.0, 15.0, 20.0)
+
+
+def stage34_size_electric(load_kw, pv1_kw, dt_h, critical_w, p) -> dict:
+    """АКБ — за автономною роботою; ФЕМ — найменша кількість модулів без дефіциту."""
+    need = critical_w / 1000 * p['bat_autonomy'] / (p['bat_dod'] * p['bat_eta'])
+    need = max(need, critical_w / 1000 / (p['bat_c'] * p['bat_eta']))
+    total = max(1e-9, sum(load_kw) * dt_h)
+    bats = [b for b in STAGE34_BATTERIES_KWH if b >= need - 1e-9] or [STAGE34_BATTERIES_KWH[-1]]
+    for bat in bats:
+        for n in range(1, 61):
+            pv = n * p['pv_module_w'] / 1000
+            r = stage34_battery_run(load_kw, pv1_kw, pv, bat, dt_h, p)
+            if r['unmet_kwh'] <= 0.001 * total:
+                return dict(pv_kwp=pv, modules=n, bat_kwh=bat, bat_need_kwh=need, load_kwh=total, found=True, **r)
+    return dict(pv_kwp=pv, modules=n, bat_kwh=bat, bat_need_kwh=need, load_kwh=total, found=False, **r)
+
+
+# ---- Вихідні дані й проєкт ---------------------------------------------------
+def flat_plate_h(velocity, length, t_c):
+    """h плоскої поверхні, Вт/(м²·К): формули 21.1–21.4."""
+    if velocity <= 0:
+        return 0.0
+    k, nu, pr = 0.0242 + 7.2e-5 * t_c, 1.33e-5 + 9.0e-8 * t_c, 0.71
+    re = velocity * length / nu
+    nus = (0.664 * re ** 0.5 if re <= 5e5 else 0.037 * re ** 0.8 - 871) * pr ** (1 / 3)
+    return nus * k / length
+
+
+def stage30_collect_base(state, product, mass_kg, step_minutes, params, scale=None) -> dict:
+    """Збирає вихідні дані етапів 1–29 для спряженої моделі. scale — множники етапу 42."""
+    need = {'stage25_collector_resource_profile': 'п.25', 'stage25_collector_parameters': 'п.25', 'psychro_model': 'п.9',
+            'stage26_precharge_profile': 'п.26', 'stage26_load_settings': 'п.26', 'stage27_design_cfg': 'п.27',
+            'dryer_geometry': 'п.11', 'construction_thermal_capacity_components': 'п.20',
+            'product_heating_summary': 'п.19', 'coupled_drying_summary': 'п.15'}
+    miss = sorted({v for k, v in need.items() if k not in state})
+    if miss:
+        raise ValueError('Спершу виконай етапи: ' + ', '.join(miss) + '.')
+    sc = dict(g=1.0, ta=0.0, k=1.0, x0=0.0, eta0=1.0, a1=1.0, ua=1.0, eps=0.0, dp=1.0, latent=1.0)
+    sc.update(scale or {})
+    main = state['stage25_collector_resource_profile']
+    psy = state['psychro_model']
+    pre = state['stage26_precharge_profile']
+    col = dict(state['stage25_collector_parameters'])
+    if float(col.get('gross_area_m2') or 0) <= 0:
+        raise ValueError('У п.25 не задано площу колектора.')
+    if len(psy) != len(main):
+        raise ValueError('Часові ряди п.9 і п.25 мають різну довжину. Перерахуй їх.')
+
+    def pv_poa(frame, fallback):
+        same = (abs(params['pv_tilt'] - float(col['tilt_deg'])) < 1e-9 and abs(params['pv_az'] - float(col['azimuth_deg'])) < 1e-9)
+        if same or frame.empty:
+            return list(fallback)
+        return list(calculate_collector_plane_irradiance_stage25(
+            frame, float(state['latitude']), float(state['longitude']), params['pv_tilt'], params['pv_az'],
+            float(col['ground_albedo']))['collector_poa_global_w_m2'])
+
+    g_main = [float(x) for x in main['collector_poa_global_w_m2']]
+    n0 = len(pre)
+    if n0:
+        need_cols = {'ALLSKY_SFC_SW_DWN', 'ALLSKY_SFC_SW_DNI', 'ALLSKY_SFC_SW_DIFF'}
+        if not need_cols <= set(pre.columns):
+            raise ValueError('Повтори п.26: профіль попереднього заряду сформовано старою версією програми.')
+        pre2 = pre.assign(T2M=pre['ambient_c'])
+        g_pre, ta_pre = [float(x) for x in pre['poa_w_m2']], [float(x) for x in pre['ambient_c']]
+        g_pv = pv_poa(pre2, g_pre) + pv_poa(main, g_main)
+    else:
+        g_pre, ta_pre, g_pv = [], [], pv_poa(main, g_main)
+    layers = state['construction_thermal_capacity_components']
+    layers = layers[layers['include'].fillna(False).astype(bool) & (layers['element_role'] == 'Шар огородження')]
+    walls = []
+    for name, grp in layers.groupby('assembly', sort=False):
+        walls.append(dict(area=float(grp['area_m2'].iloc[0]), delta=(grp['thickness_mm'].astype(float) / 1000).tolist(),
+                          lam=grp['thermal_conductivity_w_m_k'].astype(float).tolist(),
+                          cap=(grp['mass_kg'].astype(float) * grp['cp_kj_kg_k'].astype(float)).tolist()))
+    if not walls:
+        raise ValueError('У п.20 немає активних шарів огородження.')
+    col['eta0'] = float(col['eta0']) * sc['eta0']
+    col['a1_w_m2_k'] = float(col['a1_w_m2_k']) * sc['a1']
+    cfg = dict(state['stage27_design_cfg'])
+    cfg['pcm_latent_kj_kg'] = float(cfg['pcm_latent_kj_kg']) * sc['latent']
+    s15, s19, opt26 = state['coupled_drying_summary'], state['product_heating_summary'], state['stage26_load_settings']
+    bal = calculate_mass_balance(mass_kg, float(product['initial_moisture_pct']) + sc['x0'], float(product['final_moisture_pct']))
+    day = [m == 'Денний режим' for m in main['operating_mode']]
+    return dict(index=list(pre.index) + list(main.index), n0=n0, step_min=int(step_minutes),
+        ta=[x + sc['ta'] for x in ta_pre + [float(x) for x in main['T2M']]],
+        g=[x * sc['g'] for x in g_pre + g_main], gpv=[x * sc['g'] for x in g_pv],
+        w=[0.0] * n0 + [float(x) for x in psy['humidity_ratio_kg_kg']], pk=[101.325] * n0 + [float(x) for x in psy['PS']],
+        ws=[0.0] * n0 + [float(x) for x in main['WS10M']], day=[False] * n0 + day,
+        col=col, cfg=cfg, walls=walls, geom=dict(state['dryer_geometry']), mass=float(mass_kg),
+        md=bal['dry_matter_kg'], x0=bal['initial_dry_basis'], xt=bal['final_dry_basis'], water_kg=bal['water_to_remove_kg'],
+        cs=float(s19['dry_matter_cp_kj_kg_k']), cwat=float(s19['water_cp_kj_kg_k']), tg0=float(s19['initial_product_temp_c']),
+        tdry=float(product['target_drying_temp_c']), tmin=float(product['working_temp_min_c']),
+        tmax_prod=float(product['max_product_temp_c']), dew_margin=float(product['dew_point_margin_c']),
+        area_path=float(s15['active_flow_area_per_path_m2']), paths=int(s15['parallel_path_count']),
+        zones=int(s15['zone_count']), v=float(state['stage14_air_velocity_m_s']), eps=min(0.95, max(0.0, float(opt26['recup']) + sc['eps'])),
+        ach=float(opt26['air_changes']), h_in_night=float(opt26['night_h_inside']), h_out_min=float(opt26['night_h_outside_min']),
+        k_scale=sc['k'], ua_scale=sc['ua'], dp_scale=sc['dp'], params=dict(params))
+
+
+def stage39_build_design(b: dict, v=None, tdry=None, eps=None, area=None, vw=0.1, mpcm=0.0, pv_kwp=0.0, bat_kwh=0.0,
+                         ten_kw=0.0) -> dict:
+    """Проєкт установки: з витрати повітря, T сушіння, площі колектора й бака — усі похідні параметри."""
+    p = b['params']
+    v = b['v'] if v is None else float(v)
+    tdry = b['tdry'] if tdry is None else float(tdry)
+    eps = b['eps'] if eps is None else float(eps)
+    area = float(b['col']['gross_area_m2']) if area is None else float(area)
+    if not 0.15 <= v <= 1.0:
+        raise ValueError('Швидкість повітря поза областю Page 0,15–1,00 м/с.')
+    n0 = b['n0']
+    active = [i for i in range(n0, len(b['ta'])) if b['day'][i]]
+    if not active:
+        raise ValueError('У ряді немає денних інтервалів.')
+    # Розрахункова точка HX — найхолодніше зовнішнє повітря денного режиму.
+    i0 = min(active, key=lambda i: b['ta'][i])
+    ta, w, pk = b['ta'][i0], b['w'][i0], b['pk'][i0]
+    pv = w * pk / (0.621945 + w)
+    mda = (pk - pv) * 1000 / (287.055 * (tdry + 273.15)) * v * b['area_path'] * b['paths']
+    c_air = mda * (1.006 + 1.86 * w)
+    # Початок сушіння: відпрацьоване повітря охолоджене холодним зерном, рекуперація мінімальна.
+    t_rec = ta + eps * max(0.0, min(tdry, max(b['tg0'], ta)) - ta)
+    q = c_air * (tdry - t_rec)
+    tw_des = tdry + float(b['cfg']['hx_design_approach_k'])
+    hx = stage30_size_heat_exchanger(q, mda, w, t_rec, tdry, tw_des, p)
+    aero = stage31_aerodynamics(v, b['area_path'], b['paths'], b['mass'], float(b['geom']['total_drying_area_m2']),
+                                int(b['geom']['tray_count']), tdry, p)
+    aero['fan_w'] *= b['dp_scale']
+    rise = max(2.0, float(b['col']['fluid_rise_k']))
+    m_col = float(b['col']['eta0']) * 1000.0 * area / (4186.0 * rise)
+    cfg = dict(b['cfg'], drying_air_c=tdry)
+    cfg['tank_volume_limit_m3'] = max(float(cfg['tank_volume_limit_m3']), 1e-6)
+    tank = stage27_derive_geometry_and_transfer(vw, mpcm, cfg, 0.0)
+    re = 1.12 * v * 0.00449 / 1.9e-5
+    h_p = (2 + 1.1 * re ** 0.6 * 0.71 ** (1 / 3)) * 0.027 / 0.00449
+    ua_grain = h_p * 6.0 / 0.00449 * b['mass'] / 1351.4 / 1000.0
+    u_ch = aero['flow_m3_s'] / float(b['geom']['gross_flow_area_m2'])
+    h_in = max(b['h_in_night'], flat_plate_h(u_ch, float(b['geom']['flow_path_length_m']), tdry))
+    return dict(v=v, tdry=tdry, eps=eps, area=area, vw=float(vw), mpcm=float(mpcm), pv_kwp=float(pv_kwp), bat_kwh=float(bat_kwh),
+                ten_kw=float(ten_kw), mda=mda, hx=hx, aero=aero, tank=tank, cfg=cfg, m_col=m_col,
+                hyd_col=stage31_hydraulics(m_col, p['dp_col'], p), hyd_hx=stage31_hydraulics(hx['water_kg_s'], p['dp_hxw'], p),
+                ua_grain=ua_grain, h_in=h_in, tmin=min(b['tmin'], tdry - 2.0))
+
+
+# ---- Етапи 35–38: спряжена модель ---------------------------------------------
+def stage37_wall_step(temps, wall, g_in, t_air, h_out, t_amb, q_extra_kw, dt_s):
+    """Неявний Euler для шарів однієї стінки (формули 24.8–24.11), кВт."""
+    import numpy as np
+    a, dl, lam, cap = wall['area'], wall['delta'], wall['lam'], wall['cap']
+    n = len(cap)
+    if g_in > 0:
+        g_in = 1.0 / (1.0 / (g_in * a) + dl[0] / (2 * lam[0] * a)) / 1000.0
+    g_out = 1.0 / (dl[-1] / (2 * lam[-1] * a) + 1.0 / (h_out * a)) / 1000.0
+    m = np.zeros((n, n))
+    r = np.zeros(n)
+    for j in range(n):
+        m[j, j] += cap[j] / dt_s
+        r[j] += cap[j] / dt_s * temps[j]
+        if j:
+            g = 1.0 / (dl[j - 1] / (2 * lam[j - 1] * a) + dl[j] / (2 * lam[j] * a)) / 1000.0
+            m[j, j] += g
+            m[j - 1, j - 1] += g
+            m[j, j - 1] -= g
+            m[j - 1, j] -= g
+    m[0, 0] += g_in
+    r[0] += g_in * t_air + q_extra_kw
+    m[-1, -1] += g_out
+    r[-1] += g_out * t_amb
+    new = np.linalg.solve(m, r).tolist()
+    return new, g_in * (t_air - new[0]), g_out * (new[-1] - t_amb)
+
+
+def pcm_entropy_kj_kg_k(t_c, cfg):
+    """Ентропія PCM відносно T початку плавлення."""
+    import math
+    ts, tl = cfg['pcm_solidus_c'] + 273.15, cfg['pcm_liquidus_c'] + 273.15
+    cs, cl = cfg['pcm_cp_solid_kj_kg_k'], cfg['pcm_cp_liquid_kj_kg_k']
+    cm = 0.5 * (cs + cl) + cfg['pcm_latent_kj_kg'] / (tl - ts)
+    t = t_c + 273.15
+    if t <= ts:
+        return cs * math.log(t / ts)
+    if t < tl:
+        return cm * math.log(t / ts)
+    return cm * math.log(tl / ts) + cl * math.log(t / tl)
+
+
+def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання', allow_night_drying=False, max_substep_s=120.0,
+                           exergy=False) -> tuple[pd.DataFrame, dict]:
+    """
+    Етапи 35–38. Єдина часова модель: колектор, бак із PCM, ТЕН, HX, рекуператор, зерно по зонах,
+    огородження, ФЕМ, АКБ та автоматичне керування. На кожному підкроці стан повітря після
+    рекуператора, HX, зерна та стінки узгоджується ітераційно (етап 37).
+
+    Режим бака визначає програма за чистим тепловим потоком, а не ручні клапани.
+    """
+    import math
+    if night not in ('Без дії', 'Провітрювання', 'Підігрів'):
+        raise ValueError('Невідомий нічний режим.')
+    p, cfg, col = b['params'], d['cfg'], b['col']
+    step_s = b['step_min'] * 60.0
+    ns = max(1, int(math.ceil(step_s / max_substep_s)))
+    dt = step_s / ns
+    dth, dtm = dt / 3600.0, dt / 60.0
+    nz, md, cs, cwat = b['zones'], b['md'], b['cs'], b['cwat']
+    mdz = md / nz
+    x0, xt, n_page = b['x0'], b['xt'], 0.784
+    tdry, mda, area = d['tdry'], d['mda'], d['area']
+    kv = 2.8e-3 * d['v'] ** 0.025 * b['k_scale']
+    cw = d['vw'] * cfg['water_density_kg_m3'] * cfg['water_cp_kj_kg_k']
+    mp, uap, uat = d['mpcm'], d['tank']['pcm_ua_w_k'] / 1000, d['tank']['tank_ua_w_k'] / 1000
+    tmax_t = float(cfg['tank_max_c'])
+    ua_hx, c_hxw = d['hx']['ua_w_k'] / 1000 * b['ua_scale'], d['hx']['c_water_kw_k']
+    eta0, a1, a2 = float(col['eta0']), float(col['a1_w_m2_k']), float(col['a2_w_m2_k2'])
+    q_on, loop_eff = float(cfg['collector_on_w_m2']), float(cfg['collector_loop_eff'])
+    cp_col = d['m_col'] * 4186.0 / area
+    cap_b, emin = d['bat_kwh'], d['bat_kwh'] * (1 - p['bat_dod'])
+    e_b = max(emin, cap_b * p['bat_soc0'] / 100)
+    kw_fan, kw_pc, kw_ph, kw_ct = (d['aero']['fan_w'] / 1000, d['hyd_col']['pump_w'] / 1000, d['hyd_hx']['pump_w'] / 1000, p['p_ctrl'] / 1000)
+    lead = int(p['ten_lead'] * 60 / b['step_min'])
+    n, n0 = len(b['ta']), b['n0']
+    tw = tp = b['ta'][0]
+    hp = pcm_specific_enthalpy_kj_kg_stage27(tp, cfg) * mp
+    x = [x0] * nz
+    tg = [b['tg0']] * nz
+    walls = [[b['ta'][n0]] * len(w['cap']) for w in b['walls']]
+    t_cut = tdry + float(cfg['hx_min_approach_k'])
+    h_cut = pcm_specific_enthalpy_kj_kg_stage27(t_cut, cfg)
+    e_nom = (cw * (tmax_t - t_cut) + mp * (pcm_specific_enthalpy_kj_kg_stage27(tmax_t, cfg) - h_cut)) / 3600
+
+    # Нічна камера: теплообмін зерна з повітрям з обох боків шару та аналогія Льюїса.
+    g_gr = b['h_in_night'] / 1000 * 2 * float(b['geom']['total_drying_area_m2'])
+    m_ch = 1.2 * float(b['geom']['chamber_volume_m3'])
+
+    def chamber_w(w_grain, ach_):
+        num = g_gr / 1.006 * w_grain + m_ch * ach_ / 3600 * wa
+        den = g_gr / 1.006 + m_ch * ach_ / 3600
+        w_ = num / den
+        for _k in range(3):
+            n_, d_ = num, den
+            for wl, ts in zip(b['walls'], walls):
+                ws_ = moist_w(ts[0], 100.0, pk)
+                if w_ > ws_:
+                    n_ += b['h_in_night'] / 1006 * wl['area'] * ws_
+                    d_ += b['h_in_night'] / 1006 * wl['area']
+            w_ = n_ / d_
+        return w_
+
+    def u_tank():
+        return (cw * (tw - t_cut) + hp - mp * h_cut) / 3600
+
+    def h_grain():
+        return sum(mdz * (cs + xx * cwat) * tt for xx, tt in zip(x, tg)) / 3600
+
+    def u_wall():
+        return sum(c * t for w, ts in zip(b['walls'], walls) for c, t in zip(w['cap'], ts)) / 3600
+
+    E = dict.fromkeys(('g_col', 'g_pv', 'col_gross', 'col_avail', 'col', 'ten', 'hx', 'hx_need', 'tank_loss', 'wall_in', 'wall_out', 'rec',
+                       'air_in', 'air_out', 'vent', 'evap', 'grain_abs', 'pv', 'pv_curt', 'load', 'unmet', 'fan', 'pump_c', 'pump_h', 'ctrl',
+                       'bat_loss', 'cond_h', 'night_hx', 'wall_lat'), 0.0)
+    X = dict.fromkeys(('sun_col', 'sun_pv', 'col', 'ten_in', 'ten_out', 'tank_d', 'hx_w', 'hx_a', 'rec_h', 'rec_c', 'ch_in', 'ch_out', 'ch_w',
+                       'ch_grain', 'ch_wall', 'fan_in', 'fan_out', 'exh', 'evap', 'bat', 'pump'), 0.0)
+    Q = {m: dict.fromkeys(('Q2', 'Q4', 'Q5', 'Q6', 'Q9', 'Qабс', 'Qвтр', 'Q2a', 'Wв'), 0.0) for m in ('Заряд', 'Розряд')}
+    m_evap = m_cond = m_vent = 0.0
+    fan_on = coll_on = heat_on = tank_full = False
+    dry_h = wait_h = extrap_h = rec_cond_h = 0.0
+    t_exh = None
+    start_u = start_tw = start_soc = None
+    max_tg, min_margin, max_iter, end_time = -99.0, 99.0, 0, None
+    min_margin_t = None
+    u0, hg0, uw0, eb0 = u_tank(), h_grain(), u_wall(), e_b
+    rows = []
+    rv = 0.4615
+    ts_sun = 5777.0
+    for i in range(n):
+        pre = i < n0
+        ta, g, gpv, wa, pk = b['ta'][i], b['g'][i], b['gpv'][i], b['w'][i], b['pk'][i]
+        if i == n0:
+            start_u, start_tw, start_soc = u_tank(), tw, (100 * e_b / cap_b if cap_b > 0 else 0.0)
+            hg0, uw0 = h_grain(), u_wall()
+        pv_kw = stage32_pv_specific_power(gpv, ta, p) * d['pv_kwp']
+        cpa = 1.006 + 1.86 * wa
+        h_out = max(b['h_out_min'], flat_plate_h(b['ws'][i], float(b['geom']['chamber_length_m']), ta))
+        soon = any((not (j < n0)) and (b['day'][j] or allow_night_drying) for j in range(i, min(n, i + lead + 1)))
+        r = dict.fromkeys(('q_col', 'q_hx', 'q_need', 'q_ten', 'q_loss', 'q_rec', 'q_wall', 'q_curt', 'fan', 'load', 'pv', 'unmet', 'pvc', 'evap', 't_in', 't_out',
+                           'rh_out', 'dry', 'chg', 'disc', 'net'), 0.0)
+        margin_min = float('nan')
+        for _ in range(ns):
+            u_before = u_tank()
+            # --- доступна електроенергія; пріоритет: контролер → вентилятор → насоси → ТЕН
+            dis_max = min(p['bat_c'] * cap_b, max(0.0, (e_b - emin) * p['bat_eta'] / dth)) if cap_b > 0 else 0.0
+            left = pv_kw + dis_max - kw_ct
+            load = kw_ct
+            # --- колектор: ввімкнення за корисною потужністю за поточної T бака
+            ti = tw + float(cfg['collector_inlet_offset_k'])
+            qs = 0.0
+            if g > 0:
+                for _k in range(4):
+                    dtc = ti + qs / (2 * cp_col) - ta
+                    qs = max(0.0, eta0 * g - a1 * dtc - a2 * dtc * dtc)
+            tank_full = tw >= tmax_t - 0.05 or (tank_full and tw > tmax_t - p['full_hyst'])
+            coll_on = not tank_full and qs >= (q_on if not coll_on else 0.5 * q_on) and qs > 0 and left >= kw_pc
+            q_col_gross = qs * area / 1000 if coll_on else 0.0
+            # --- чи потрібне сушіння зараз
+            xm = sum(x) / nz
+            need = (not pre) and xm > xt + 1e-9 and (b['day'][i] or allow_night_drying)
+            q_hx = q_need = q_rec = q_wall_sum = q_out_sum = evap_kg = 0.0
+            q6 = q9 = q_prod = q_cond = 0.0
+            fan_kw = pump_h = 0.0
+            drying = False
+            if need:
+                te = t_exh if t_exh is not None else max(ta, sum(tg) / nz)
+                it = 0
+                while True:
+                    it += 1
+                    tef = te + kw_fan / (mda * cpa)
+                    trec = ta + d['eps'] * max(0.0, tef - ta)
+                    c_air = mda * cpa
+                    cmin, cmax = min(c_air, c_hxw), max(c_air, c_hxw)
+                    q_max = crossflow_effectiveness(ua_hx / cmin, cmin / cmax) * cmin * max(0.0, tw - trec)
+                    # стінка: теплота відбирається від повітря між HX та зерном
+                    t_ch = 0.5 * (tdry + te)
+                    wnew, q_wall = [], 0.0
+                    for wl, tt in zip(b['walls'], walls):
+                        a_, qi, qo = stage37_wall_step(tt, wl, d['h_in'], t_ch, h_out, ta, 0.0, dt)
+                        wnew.append((a_, qi, qo))
+                        q_wall += qi
+                    q_req = max(0.0, c_air * (tdry - trec) + q_wall)
+                    qh = min(q_req, q_max)
+                    t_in = trec + (qh - q_wall) / c_air
+                    if t_in < d['tmin'] - (2.0 if fan_on else 0.0):
+                        break
+                    # зональний розрахунок зерна
+                    t, wz = t_in, wa
+                    nx, nt, dm_sum, q_abs, h_vap, exw, exg, exe, extr = [], [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False
+                    for z in range(nz):
+                        rh = moist_rh(t, wz, pk)
+                        extr = extr or not 20.0 <= rh <= 60.0
+                        rho_ = min(86.8, max(5.7, rh))
+                        tq = min(50.0, max(10.0, t))
+                        aw = rho_ / 100
+                        xeq = (0.129 - 6.46e-4 * tq) * (aw / (1 - aw)) ** (1 / 2.944)
+                        k = kv * math.exp(0.059 * tq) * rho_ ** (-0.139)
+                        dm = 0.0
+                        if x[z] > xeq + 1e-9:
+                            mr = min(1.0, (x[z] - xeq) / (x0 - xeq))
+                            te_ = (-math.log(mr) / k) ** (1 / n_page) if mr < 1.0 else 0.0
+                            dm = mdz * (x[z] - xeq - (x0 - xeq) * math.exp(-k * (te_ + dtm) ** n_page))
+                            dm = max(0.0, dm)
+                        cpz = 1.006 + 1.86 * wz
+                        kk = mda * cpz * (1 - math.exp(-d['ua_grain'] / nz / (mda * cpz)))
+                        c0 = mdz * (cs + x[z] * cwat)
+                        for _s in range(6):
+                            mv = dm / dt
+                            t1 = (c0 / dt * tg[z] + kk * t - mv * 2501.0) / (c0 / dt + kk - 2.326 * mv)
+                            q = kk * (t - t1)
+                            w2 = wz + mv / mda
+                            t2 = (mda * cpz * t + mv * 1.86 * t1 - q) / (mda * (1.006 + 1.86 * w2))
+                            ws2 = moist_w(t2, 99.0, pk)
+                            if w2 <= ws2 + 1e-9 or dm <= 0:
+                                break
+                            dm *= max(0.0, min(0.98, (ws2 - wz) / (w2 - wz)))
+                        if exergy:
+                            t0k, t1k = ta + 273.15, t1 + 273.15
+                            phi0 = max(0.01, moist_rh(ta, wa, pk) / 100)
+                            exw += dm * rv * t0k * math.log(max(1e-6, oswin_water_activity(x[z], t1)) / phi0)
+                            exg += c0 * ((t1 - tg[z]) - t0k * math.log(t1k / (tg[z] + 273.15)))
+                            exe += dm * (2501 - 2.326 * t1) * (1 - t0k / t1k)
+                        nx.append(x[z] - dm / mdz)
+                        nt.append(t1)
+                        dm_sum += dm
+                        h_vap += dm * (2501 + 1.86 * t1) / 3600
+                        q_abs += q
+                        t, wz = t2, w2
+                    if abs(t - te) < 0.01 or it >= 30:
+                        te = t
+                        drying = True
+                        break
+                    te = 0.5 * te + 0.5 * t if it > 6 else t
+                max_iter = max(max_iter, it)
+                if drying and left >= kw_fan + kw_ph:
+                    fan_on = True
+                    fan_kw, pump_h = kw_fan, (kw_ph if qh > 0 else 0.0)
+                    q_hx, q_need = qh, q_req
+                    t_exh = te
+                    cpo = 1.006 + 1.86 * wz
+                    tef2 = te + kw_fan / (mda * cpo)
+                    q_rec = c_air * (trec - ta)
+                    tx = tef2 - q_rec / (mda * cpo)
+                    if tx < moist_tdp(wz, pk):
+                        rec_cond_h += dth
+                    walls = [q_[0] for q_ in wnew]
+                    q_wall_sum, q_out_sum = q_wall, sum(q_[2] for q_ in wnew)
+                    h_exh = cpo * tx + 2501 * wz
+                    E['air_in'] += mda * (cpa * ta + 2501 * wa) * dth
+                    E['air_out'] += mda * h_exh * dth
+                    E['evap'] += dm_sum * (2501 - 2.326 * sum(nt) / nz) / 3600
+                    E['grain_abs'] += q_abs * dth
+                    evap_kg = dm_sum
+                    q6, q9, q_prod = mda * (cpa * ta + 2501 * wa) * dth, mda * h_exh * dth - h_vap, q_abs * dth
+                    if exergy:
+                        t0k = ta + 273.15
+                        k_ = mda * dth
+                        X['hx_w'] += qh * (1 - t0k / (tw + 273.15)) * dth
+                        e_rec, e_hx = air_exergy_kj_kg(trec, wa, ta, wa), air_exergy_kj_kg(trec + qh / c_air, wa, ta, wa)
+                        e_in, e_o = air_exergy_kj_kg(t_in, wa, ta, wa), air_exergy_kj_kg(te, wz, ta, wa)
+                        e_f, e_x = air_exergy_kj_kg(tef2, wz, ta, wa), air_exergy_kj_kg(tx, wz, ta, wa)
+                        X['hx_a'] += (e_hx - e_rec) * k_
+                        X['ch_wall'] += (e_hx - e_in) * k_
+                        X['ch_in'] += e_in * k_
+                        X['ch_out'] += e_o * k_
+                        X['ch_w'] += exw / 3600
+                        X['ch_grain'] += exg / 3600
+                        X['evap'] += exe / 3600
+                        X['fan_in'] += kw_fan * dth
+                        X['fan_out'] += (e_f - e_o) * k_
+                        X['rec_h'] += (e_f - e_x) * k_
+                        X['rec_c'] += e_rec * k_
+                        X['exh'] += e_x * k_
+                    x, tg = nx, nt
+                    dry_h += dth
+                    extrap_h += dth if extr else 0.0
+                    max_tg = max(max_tg, max(tg))
+                    r['t_in'] += t_in
+                    r['t_out'] += te
+                    r['rh_out'] += moist_rh(te, wz, pk)
+                    r['dry'] += 1
+                    if sum(x) / nz <= xt + 1e-9 and end_time is None:
+                        end_time = b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1))
+                else:
+                    drying = False
+                    fan_on = False
+                    wait_h += dth
+            else:
+                fan_on = False
+            left -= fan_kw + pump_h
+            load += fan_kw + pump_h
+            vent_kw = 0.0
+            if not pre and not drying:
+                # --- етап 36: зерно, повітря й стінка камери без сушіння
+                t_exh = None
+                tm = sum(tg) / nz
+                xm = sum(x) / nz
+                wg = moist_w(tm, 100 * min(0.95, oswin_water_activity(xm, tm)), pk)
+                wc = chamber_w(wg, b['ach'])
+                tdp = moist_tdp(wc, pk)
+                margin = min(ts[0] for ts in walls) - tdp
+                if margin < min_margin:
+                    min_margin, min_margin_t = margin, b['index'][i]
+                margin_min = margin if margin_min != margin_min else min(margin_min, margin)
+                act = margin < b['dew_margin'] or (heat_on and margin < b['dew_margin'] + 1.0)
+                heat_on = act
+                ach, qn = b['ach'], 0.0
+                if act and night == 'Провітрювання' and wa < wc and left >= p['vent_w'] / 1000:
+                    ach = max(ach, p['vent_ach'])
+                    vent_kw = p['vent_w'] / 1000
+                elif act and night == 'Підігрів' and left >= kw_ph:
+                    qn = min(p['hx_nat'] * ua_hx * max(0.0, tw - tm), 2.0)  # кВт
+                    pump_h = kw_ph if qn > 0 else 0.0
+                    load += pump_h
+                    left -= pump_h
+                left -= vent_kw
+                load += vent_kw
+                mv = m_ch * ach / 3600
+                wc = chamber_w(wg, ach)
+                g_w = [b['h_in_night'] / 1000 * wl['area'] for wl in b['walls']]
+                # T повітря камери: зерно, стінки, інфільтрація та HX у квазістаціонарному балансі.
+                tc = ((qn + g_gr * tm + sum(g_ * ts[0] for g_, ts in zip(g_w, walls)) + mv * cpa * ta) / (g_gr + sum(g_w) + mv * cpa))
+                me = mv * (wc - wa) * dt
+                wnew, qw, qo_, mc = [], 0.0, 0.0, 0.0
+                for wl, tt in zip(b['walls'], walls):
+                    wsurf = moist_w(tt[0], 100.0, pk)
+                    c_ = b['h_in_night'] / 1006.0 * wl['area'] * max(0.0, wc - wsurf) * dt
+                    a_, qi, qo = stage37_wall_step(tt, wl, b['h_in_night'], tc, h_out, ta, c_ * (2501 - 2.326 * tc) / dt, dt)
+                    E['wall_lat'] += c_ * (2501 - 2.326 * tc) / 3600
+                    wnew.append(a_)
+                    qw += qi
+                    qo_ += qo
+                    mc += c_
+                walls = wnew
+                q_wall_sum, q_out_sum = qw, qo_
+                loss_m = me + mc
+                c0 = md * (cs + xm * cwat)
+                q_v = mv * cpa * (tc - ta)
+                t1 = (c0 * tm + (qn - qw - q_v) * dt - loss_m * 2501.0) / (c0 - 2.326 * loss_m)
+                tg = [tt + t1 - tm for tt in tg]
+                x = [xx - loss_m / md for xx in x]
+                m_vent += me
+                m_cond += mc
+                E['vent'] += q_v * dth + me * (2501 + 1.86 * t1) / 3600
+                E['cond_h'] += mc * (2501 + 1.86 * t1) / 3600
+                E['night_hx'] += qn * dth
+                q9, q_cond = q_v * dth + me * (2501 + 1.86 * t1) / 3600, mc * (2501 + 1.86 * t1) / 3600
+                q_prod = (qn - qw - q_v) * dth - (me + mc) * (2501 + 1.86 * t1) / 3600
+                q_hx += qn
+                q_need += qn
+            # --- бак: межа Tmax обмежує прийом теплоти колектора
+            qloss = uat * (tw - ta)
+            qpcm = 0.0
+            if mp > 0:
+                ce = mp * pcm_effective_cp_stage27(tp, cfg)
+                qpcm = uap * (tw - tp) / (1 + uap * dt * (1 / cw + 1 / ce))
+            q_pot = qs * area / 1000 * loop_eff if qs >= q_on else 0.0
+            q_avail = q_col_gross * loop_eff
+            accept = max(0.0, cw * (tmax_t - tw) / dt + qloss + qpcm + q_hx)
+            q_col = min(q_avail, accept)
+            frac = q_col / q_avail if q_avail > 0 else 0.0
+            pump_c = kw_pc if coll_on and frac > 0 else 0.0
+            left -= pump_c
+            load += pump_c
+            # --- ТЕН: лише коли бак холодніший за потрібний і сушіння триває або скоро почнеться
+            q_ten = 0.0
+            todo = sum(x) / nz > xt + 1e-9
+            if d['ten_kw'] > 0 and todo and soon and tw < tdry + float(cfg['hx_design_approach_k']):
+                own = pv_kw - load
+                if cap_b > 0 and 100 * e_b / cap_b > p['ten_soc']:
+                    own = left
+                q_ten = min(d['ten_kw'], max(0.0, own), max(0.0, cw * (tmax_t - tw) / dt))
+                load += q_ten
+            t0k, twk = ta + 273.15, tw + 273.15
+            s_old = cw * math.log(twk) + (mp * pcm_entropy_kj_kg_k(tp, cfg) if exergy and mp > 0 else 0.0)
+            tw_old = tw
+            tw += (q_col + q_ten - q_hx - qloss - qpcm) * dt / cw
+            hp += qpcm * dt
+            if mp > 0:
+                tp = pcm_temperature_from_h_stage27(hp / mp, cfg)
+            # --- шина постійного струму й АКБ
+            net = pv_kw - load
+            short = curt = 0.0
+            if net >= 0:
+                ch = min(net, p['bat_c'] * cap_b, max(0.0, (cap_b - e_b) / (p['bat_eta'] * dth))) if cap_b > 0 else 0.0
+                e_b += ch * p['bat_eta'] * dth
+                E['bat_loss'] += ch * (1 - p['bat_eta']) * dth
+                curt = net - ch
+            else:
+                ds = min(-net, dis_max)
+                e_b -= ds / p['bat_eta'] * dth
+                E['bat_loss'] += ds * (1 / p['bat_eta'] - 1) * dth
+                short = -net - ds
+            du = u_tank() - u_before
+            mode = 'Заряд' if du > 0 else 'Розряд'
+            if not pre:
+                qq = Q[mode]
+                qq['Q2'] += q_col * dth
+                qq['Q2a'] += max(q_avail, q_pot) * dth
+                qq['Q5'] += q_ten * dth
+                qq['Q4'] += abs(du)
+                qq['Qвтр'] += (qloss + q_wall_sum) * dth + q_cond
+                qq['Q6'] += q6
+                qq['Q9'] += q9
+                qq['Qабс'] += q_prod
+                qq['Wв'] += fan_kw * dth
+            for k_, v_ in (('g_col', g * area / 1000), ('g_pv', gpv * d['pv_kwp'] / p['pv_eta'] / 1000), ('col_gross', q_col_gross * frac), ('col_avail', max(q_avail, q_pot)),
+                           ('col', q_col), ('ten', q_ten), ('hx', q_hx), ('hx_need', q_need), ('tank_loss', qloss), ('wall_in', q_wall_sum),
+                           ('wall_out', q_out_sum), ('rec', q_rec), ('pv', pv_kw), ('pv_curt', curt), ('load', load), ('unmet', short),
+                           ('fan', fan_kw + vent_kw), ('pump_c', pump_c), ('pump_h', pump_h), ('ctrl', kw_ct)):
+                E[k_] += v_ * dth
+            if exergy:
+                psi = 1 - 4 / 3 * t0k / ts_sun + (t0k / ts_sun) ** 4 / 3
+                X['sun_col'] += g * area / 1000 * psi * dth
+                X['sun_pv'] += gpv * d['pv_kwp'] / p['pv_eta'] / 1000 * psi * dth
+                X['col'] += q_col_gross * frac * (1 - t0k / (ti + qs / (2 * cp_col) + 273.15)) * dth
+                X['ten_in'] += q_ten * dth
+                X['ten_out'] += q_ten * (1 - t0k / twk) * dth
+                s_new = cw * math.log(tw + 273.15) + (mp * pcm_entropy_kj_kg_k(tp, cfg) if mp > 0 else 0.0)
+                X['tank_d'] += du - t0k * (s_new - s_old) / 3600
+                X['pump'] += (pump_c + pump_h) * dth
+                if not drying and q_hx > 0:
+                    X['hx_w'] += q_hx * (1 - t0k / twk) * dth
+            m_evap += evap_kg
+            for k_, v_ in (('q_col', q_col), ('q_hx', q_hx), ('q_need', q_need), ('q_ten', q_ten), ('q_loss', qloss), ('q_rec', q_rec), ('q_wall', q_wall_sum),
+                           ('q_curt', max(q_avail, q_pot) - q_col), ('fan', fan_kw + vent_kw), ('load', load), ('pv', pv_kw), ('unmet', short), ('pvc', curt)):
+                r[k_] += v_ / ns
+            r['evap'] += evap_kg
+            r['chg'] += (q_col + q_ten > 1e-6) / ns
+            r['disc'] += (q_hx > 1e-6) / ns
+            r['net'] += du
+        k_ = max(1, r['dry'])
+        xs = sum(x) / nz
+        mode = ('Заряд і розряд' if r['chg'] > 0.5 and r['disc'] > 0.5 else 'Заряд' if r['chg'] > 0.5 else 'Розряд' if r['disc'] > 0.5 else 'Очікування')
+        rows.append({'phase': 'Попередній заряд' if pre else 'Робочий цикл', 'storage_mode': mode,
+            'net_storage': 'накопичення' if r['net'] > 1e-6 else 'віддача' if r['net'] < -1e-6 else 'без змін',
+            'fan_on': r['dry'] > 0, 'collector_to_tank_kw': r['q_col'], 'tank_to_air_kw': r['q_hx'], 'heat_required_kw': r['q_need'],
+            'heater_kw': r['q_ten'], 'tank_loss_kw': r['q_loss'], 'recuperated_kw': r['q_rec'], 'chamber_wall_kw': r['q_wall'],
+            'collector_curtailed_kw': r['q_curt'], 'water_temp_c': tw, 'pcm_temp_c': tp if mp > 0 else float('nan'),
+            'tank_soc_pct': 100 * min(1.0, max(0.0, u_tank() / e_nom)) if e_nom > 0 else float('nan'),
+            'air_in_c': r['t_in'] / k_ if r['dry'] else float('nan'), 'air_out_c': r['t_out'] / k_ if r['dry'] else float('nan'),
+            'air_out_rh_pct': r['rh_out'] / k_ if r['dry'] else float('nan'),
+            'grain_temp_c': sum(tg) / nz if not pre else float('nan'), 'moisture_wb_pct': 100 * xs / (1 + xs) if not pre else float('nan'),
+            'moisture_first_wb_pct': 100 * x[0] / (1 + x[0]) if not pre else float('nan'),
+            'moisture_last_wb_pct': 100 * x[-1] / (1 + x[-1]) if not pre else float('nan'),
+            'evaporated_kg': r['evap'], 'wall_surface_c': min(ts[0] for ts in walls) if not pre else float('nan'), 'dew_margin_k': margin_min,
+            'pv_kw': r['pv'], 'electric_load_kw': r['load'], 'fan_kw': r['fan'], 'pv_curtailed_kw': r['pvc'], 'electric_unmet_kw': r['unmet'],
+            'battery_soc_pct': 100 * e_b / cap_b if cap_b > 0 else 0.0})
+    prof = pd.DataFrame(rows, index=pd.DatetimeIndex(b['index'], name='time_local'))
+    wb = [100 * xx / (1 + xx) for xx in x]
+    dur = prof[prof['fan_on']]
+    spread = float((dur['moisture_last_wb_pct'] - dur['moisture_first_wb_pct']).iloc[-1]) if len(dur) else float('nan')
+    done = end_time is not None
+    # Баланси: бак, повітря із зерном та стінкою, стінка, шина постійного струму.
+    fan_main = kw_fan * dry_h
+    res_tank = (u_tank() - u0) - (E['col'] + E['ten'] - E['hx'] - E['tank_loss'])
+    res_ch = (h_grain() - hg0) - (E['hx'] + fan_main + E['air_in'] - E['air_out'] - E['wall_in'] - E['vent'] - E['cond_h'])
+    res_wall = (u_wall() - uw0) - (E['wall_in'] + E['wall_lat'] - E['wall_out'])
+    res_el = E['pv'] + E['unmet'] - E['pv_curt'] - E['load'] - E['bat_loss'] - (e_b - eb0)
+    res_water = md * (x0 - sum(x) / nz) - m_evap - m_vent - m_cond
+    s = dict(energy=E, exergy=X, patent=Q, finished=done, end_time=str(end_time) if done else '', drying_hours=dry_h, waiting_hours=wait_h,
+        water_evaporated_kg=m_evap, final_moisture_wb_pct=sum(wb) / nz, moisture_spread_pct=spread,
+        max_grain_temp_c=max_tg if dry_h > 0 else float('nan'), min_dew_margin_k=min_margin, min_dew_margin_time=str(min_margin_t),
+        condensate_kg=m_cond, night_vent_water_kg=m_vent, heat_shortfall_kwh=max(0.0, E['hx_need'] - E['hx']),
+        heat_coverage_pct=100 * E['hx'] / E['hx_need'] if E['hx_need'] > 1e-9 else 100.0, electric_unmet_kwh=E['unmet'],
+        page_extrapolation_pct=100 * extrap_h / dry_h if dry_h > 0 else 0.0, recuperator_condensation_h=rec_cond_h, max_coupling_iterations=max_iter,
+        water_temp_start_c=start_tw, tank_energy_start_kwh=start_u, tank_soc_start_pct=100 * min(1.0, max(0.0, start_u / e_nom)) if e_nom > 0 else 0.0,
+        battery_soc_start_pct=start_soc, final_water_c=tw, tank_capacity_kwh=e_nom, tank_change_kwh=u_tank() - u0, battery_change_kwh=e_b - eb0,
+        min_battery_soc_pct=float(prof['battery_soc_pct'].min()), residual_tank_kwh=res_tank, residual_chamber_kwh=res_ch,
+        residual_wall_kwh=res_wall, residual_electric_kwh=res_el, residual_water_kg=res_water, substep_s=dt)
+    return prof, s
+
+
+# ---- Етап 39: автоматичний підбір ----------------------------------------------
+STAGE39_TANKS_L = (30, 50, 80, 100, 120, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000)
+STAGE39_HEATERS_KW = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0)
+
+
+STAGE39_CAPACITIES_KWH = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.5, 8.0, 10.0, 13.0, 16.0, 20.0, 26.0, 33.0, 40.0)
+
+
+def stage39_feasible(s, delta) -> bool:
+    return bool(s['finished'] and s['waiting_hours'] <= 1e-9 and s['heat_shortfall_kwh'] <= delta * max(1e-9, s['energy']['hx_need']))
+
+
+def stage39_size_tank(b, share, substep=300.0, night='Провітрювання', cap_from=0.0, allow_night_drying=False, **kw):
+    """Найменша енергоємність бака, за якої сушіння не переривається; ТЕН і межі електрики вимкнено."""
+    tdry = b['tdry'] if kw.get('tdry') is None else kw['tdry']
+    cfg = dict(b['cfg'], drying_air_c=tdry)
+    if cfg['tank_max_c'] <= tdry + cfg['hx_min_approach_k']:
+        return None
+    ew, ep = stage27_energy_per_unit_design(cfg)
+    f = b['params']['design_sun']
+    c = dict(b, g=[x * f for x in b['g']], gpv=[x * f for x in b['gpv']])
+    worst, worse = float('inf'), 0
+    for cap in (x for x in STAGE39_CAPACITIES_KWH if x >= cap_from - 1e-9):
+        vw = max(float(cfg['water_volume_min_m3']), cap * (1 - share) / ew)
+        mp = cap * share / ep
+        d = stage39_build_design(b, vw=vw, mpcm=mp, pv_kwp=1000.0, bat_kwh=1000.0, **kw)
+        if d['tank']['tank_internal_volume_m3'] > float(cfg['tank_volume_limit_m3']):
+            return None
+        prof, s = simulate_dryer_stage38(c, d, night=night, allow_night_drying=allow_night_drying, max_substep_s=substep)
+        if stage39_feasible(s, float(cfg['acceptable_unmet_fraction'])):
+            d['cap_kwh'] = cap
+            return d, prof, s
+        # Більший бак лише холодніший: далі шукати немає сенсу.
+        score = s['waiting_hours'] + s['heat_shortfall_kwh']
+        worse = worse + 1 if score > worst + 1e-9 else 0
+        worst = min(worst, score)
+        if worse >= 4:
+            return None
+    return None
+
+
+def stage39_complete_design(b, d, substep=120.0, night='Провітрювання', allow_night_drying=False):
+    """Додає ФЕМ, АКБ і ТЕН до теплового проєкту та повторює повний розрахунок."""
+    p = b['params']
+    free = dict(d, pv_kwp=1000.0, bat_kwh=1000.0, ten_kw=0.0)
+    prof, s0 = simulate_dryer_stage38(b, free, night=night, allow_night_drying=allow_night_drying, max_substep_s=substep)
+    pv1 = [stage32_pv_specific_power(g * p['design_sun'], t, p) for g, t in zip(b['gpv'], b['ta'])]
+    crit = d['aero']['fan_w'] + d['hyd_col']['pump_w'] + d['hyd_hx']['pump_w'] + p['p_ctrl']
+    el = stage34_size_electric(prof['electric_load_kw'].tolist(), pv1, b['step_min'] / 60, crit, p)
+    # ТЕН: передати потрібну партії теплоту за час випередження.
+    need = p['ten_cover'] * s0['energy']['hx_need'] / max(1.0, p['ten_lead'])
+    ten = next((x for x in STAGE39_HEATERS_KW if x >= need), STAGE39_HEATERS_KW[-1])
+    return dict(d, pv_kwp=el['pv_kwp'], bat_kwh=el['bat_kwh'], ten_kw=ten, electric=el, ten_need_kw=need)
+
+
+def stage39_reserve_check(b, d, night='Провітрювання', allow_night_drying=False) -> tuple[pd.DataFrame, float | None]:
+    """Похмурий сценарій: те саме обладнання без ТЕН і з ТЕН; потужність ФЕМ, за якої ТЕН забезпечує партію."""
+    f = b['params']['cloud']
+    c = dict(b, g=[x * f for x in b['g']], gpv=[x * f for x in b['gpv']])
+    run = lambda bb, dd: simulate_dryer_stage38(bb, dd, night=night, allow_night_drying=allow_night_drying)[1]
+    rows = []
+    for name, bb, dd in (('Фактична погода', b, d), (f'Похмуро ({100 * f:.0f} % випромінювання), без ТЕН', c, dict(d, ten_kw=0.0)),
+                         (f'Похмуро ({100 * f:.0f} % випромінювання), з ТЕН', c, d)):
+        rows.append((name, dd['pv_kwp'], run(bb, dd)))
+    enough = None
+    for pv in (0.2, 0.3, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 20.0):
+        if pv <= d['pv_kwp']:
+            continue
+        s = run(c, dict(d, pv_kwp=pv))
+        if s['finished'] and s['waiting_hours'] <= 1e-9:
+            enough = pv
+            rows.append((f'Похмуро, з ТЕН і ФЕМ {pv:g} кВт', pv, s))
+            break
+    return pd.DataFrame([{'Сценарій': n, 'ФЕМ, кВт': pv, 'Партію висушено': 'так' if s['finished'] else 'НІ', 'Сушіння, год': s['drying_hours'],
+        'Очікування нагріву, год': s['waiting_hours'], 'Кінцева вологість, % w.b.': s['final_moisture_wb_pct'], 'Теплота колектора, кВт·год': s['energy']['col'],
+        'Теплота ТЕН, кВт·год': s['energy']['ten'], 'T води на початку, °C': s['water_temp_start_c']} for n, pv, s in rows]), enough
+
+
+def stage39_equipment_table(b, d) -> pd.DataFrame:
+    p, t = b['params'], d['tank']
+    tank_l = next((x for x in STAGE39_TANKS_L if x >= t['tank_internal_volume_m3'] * 1000), t['tank_internal_volume_m3'] * 1000)
+    i_max = max(d['pv_kwp'], (d['aero']['fan_w'] / 1000 + d['ten_kw'] + d['hyd_col']['pump_w'] / 1000 + d['hyd_hx']['pump_w'] / 1000)) * 1000 / p['bat_v']
+    rows = [
+        ('Водяний сонячний колектор (3)', 'Площа', d['area'], 'м²', 'Кількість і паспорт вибраної моделі'),
+        ('Тепловий акумулятор (4)', 'Внутрішній об’єм: розрахунковий / найближчий більший', f"{t['tank_internal_volume_m3']*1000:.0f} / {tank_l:.0f}", 'л', 'Вода + модулі PCM + вільний об’єм'),
+        ('Тепловий акумулятор (4)', 'Вода', d['vw'] * 1000, 'л', ''),
+        ('Фазозмінний матеріал (4)', 'Маса', d['mpcm'], 'кг', f"T плавлення {d['cfg']['pcm_solidus_c']:.0f}–{d['cfg']['pcm_liquidus_c']:.0f} °C"),
+        ('Теплообмінник (14)', 'UA', d['hx']['ua_w_k'], 'Вт/К', f"Площа ребристої поверхні ≈ {d['hx']['area_m2']:.1f} м²"),
+        ('Вентилятор (6)', 'Витрата', d['aero']['flow_m3_h'], 'м³/год', ''),
+        ('Вентилятор (6)', 'Повний тиск із запасом', d['aero']['dp_design_pa'], 'Па', ''),
+        ('Вентилятор (6)', 'Електрична потужність', d['aero']['fan_w'], 'Вт', ''),
+        ('Рекуператор (11)', 'Ефективність', 100 * d['eps'], '%', 'За явною теплотою'),
+        ('Насос колекторного контуру', 'Витрата', d['hyd_col']['flow_l_h'], 'л/год', f"Напір {d['hyd_col']['head_m']:.1f} м; труба DN ≥ {d['hyd_col']['pipe_d_mm']:.0f} мм"),
+        ('Насос контуру HX', 'Витрата', d['hyd_hx']['flow_l_h'], 'л/год', f"Напір {d['hyd_hx']['head_m']:.1f} м; труба DN ≥ {d['hyd_hx']['pipe_d_mm']:.0f} мм"),
+        ('Фотоелектричні модулі (5)', 'Потужність', d['pv_kwp'] * 1000, 'Вт', f"{round(d['pv_kwp'] * 1000 / p['pv_module_w'])} шт. по {p['pv_module_w']:.0f} Вт; ≈ {d['pv_kwp'] / p['pv_eta']:.1f} м²"),
+        ('Акумуляторна батарея (9)', 'Енергоємність', d['bat_kwh'], 'кВт·год', f"{d['bat_kwh'] * 1000 / p['bat_v']:.0f} А·год за {p['bat_v']:.0f} В"),
+        ('Трубчастий електронагрівник (10)', 'Потужність', d['ten_kw'] * 1000, 'Вт', f"Розрахункова потреба {d['ten_need_kw'] * 1000:.0f} Вт; резерв за похмурої погоди"),
+        ('Розподільча коробка (13)', 'Розрахунковий струм шини', i_max, 'А', f"За {p['bat_v']:.0f} В"),
+    ]
+    out = pd.DataFrame(rows, columns=['Елемент (позиція на фіг. 1)', 'Параметр', 'Значення', 'Одиниця', 'Примітка'])
+    out['Значення'] = [x if isinstance(x, str) else f'{x:.3g}' if abs(x) < 10 else f'{x:.0f}' for x in out['Значення']]
+    return out
+
+
+def stage39_checks(b, d, s) -> pd.DataFrame:
+    g = b['geom']
+    rows = [
+        ('Кінцева вологість досягнута', s['finished'], f"{s['final_moisture_wb_pct']:.2f} % w.b."),
+        ('Сушіння без пауз через нестачу теплоти', s['waiting_hours'] < 1e-9, f"очікування {s['waiting_hours']:.2f} год"),
+        ('Покриття теплової потреби ≥ 99,9 %', s['heat_coverage_pct'] >= 99.9, f"{s['heat_coverage_pct']:.2f} %"),
+        ('Електроспоживання покрито ФЕМ та АКБ', s['electric_unmet_kwh'] <= 0.001 * max(1e-9, s['energy']['load']), f"дефіцит {s['electric_unmet_kwh']:.3f} кВт·год"),
+        ('Температура зерна не вища за допустиму', not s['max_grain_temp_c'] > b['tmax_prod'], f"{s['max_grain_temp_c']:.1f} °C за межі {b['tmax_prod']:.0f} °C"),
+        ('Немає конденсації на стінках камери', s['condensate_kg'] <= 1e-6, f"найменший запас {s['min_dew_margin_k']:.1f} К, конденсат {s['condensate_kg']*1000:.1f} г"),
+        ('Нерівномірність вологості між першим і останнім шаром ≤ 2 % w.b.', s['moisture_spread_pct'] <= 2.0, f"{s['moisture_spread_pct']:.2f} % w.b."),
+        ('Опір шару в області ASABE D272.3 (v ≤ 0,203 м/с)', d['aero']['bed_in_range'], f"v = {d['v']:.2f} м/с"),
+        ('Лотки вміщуються в камеру', bool(g['tray_fits_in_plan'] and g['stack_fits_height']), ''),
+        ('Бак у межах допустимого об’єму', d['tank']['tank_internal_volume_m3'] <= float(b['cfg']['tank_volume_limit_m3']), f"{d['tank']['tank_internal_volume_m3']:.3f} м³"),
+        ('PCM однорідний за температурою (Bi ≤ 0,1)', d['mpcm'] <= 0 or d['tank']['pcm_biot'] <= 0.1, f"Bi = {d['tank']['pcm_biot']:.1f}"),
+        ('RH сушильного агента в області Page (20–60 %)', s['page_extrapolation_pct'] <= 0, f"екстраполяція {s['page_extrapolation_pct']:.0f} % часу"),
+    ]
+    return pd.DataFrame([(a, 'так' if ok else 'НІ', c) for a, ok, c in rows], columns=['Перевірка', 'Виконано', 'Значення'])
+
+
+# ---- Етапи 40–41 ---------------------------------------------------------------
+def stage40_indicators(b, d, s) -> pd.DataFrame:
+    e, hfg = s['energy'], 2501 - 2.326 * min(45.0, d['tdry'])
+    m = max(1e-9, s['water_evaporated_kg'])
+    use = m * hfg / 3600
+    el = e['fan'] + e['pump_c'] + e['pump_h'] + e['ctrl']
+    spent = e['hx'] + el
+    pct = lambda a, c: 100 * a / c if c > 1e-9 else float('nan')
+    active_area = float(b['geom']['total_drying_area_m2'])
+    rows = [
+        ('Тривалість активного сушіння', s['drying_hours'], 'год'),
+        ('Видалено води', s['water_evaporated_kg'], 'кг'),
+        ('Питома продуктивність за вологою', s['water_evaporated_kg'] / max(1e-9, s['drying_hours']) / active_area, 'кг/(м²·год)'),
+        ('Продуктивність за сирим зерном', b['mass'] / max(1e-9, s['drying_hours']), 'кг/год'),
+        ('Теплота, передана сушильному агенту', e['hx'], 'кВт·год'),
+        ('Теплота, повернута рекуператором', e['rec'], 'кВт·год'),
+        ('Електроенергія допоміжного обладнання', el, 'кВт·год'),
+        ('Питомі витрати теплоти', e['hx'] / m, 'кВт·год/кг води'),
+        ('Питомі витрати енергії разом (SEC)', spent / m, 'кВт·год/кг води'),
+        ('Питоме вологовидалення (SMER)', m / max(1e-9, spent), 'кг води/(кВт·год)'),
+        ('ККД сушіння (теплота випаровування / витрачена енергія)', pct(use, spent), '%'),
+        ('Частка рекуперації в нагріванні повітря', pct(e['rec'], e['rec'] + e['hx']), '%'),
+        ('ККД колектора за весь ряд (з використаної теплоти)', pct(e['col_gross'], e['g_col']), '%'),
+        ('Невикористана теплота колектора', pct(e['col_avail'] - e['col'], e['col_avail']), '%'),
+        ('Тепловтрати бака від отриманої теплоти', pct(e['tank_loss'], e['col'] + e['ten']), '%'),
+        ('Невикористана електроенергія ФЕМ', pct(e['pv_curt'], e['pv']), '%'),
+        ('Частка сонячної теплоти (решта — ТЕН від ФЕМ/АКБ)', pct(e['col'], e['col'] + e['ten']), '%'),
+        ('Частка енергії із зовнішньої мережі', 0.0, '%'),
+        ('Незабезпечена електрична потреба', s['electric_unmet_kwh'], 'кВт·год'),
+        ('Загальний ККД (випаровування / сонячна енергія на колекторі та ФЕМ)', pct(use, e['g_col'] + e['g_pv']), '%'),
+    ]
+    return pd.DataFrame(rows, columns=['Показник', 'Значення', 'Одиниця'])
+
+
+def stage40_patent_balance(s) -> pd.DataFrame:
+    """Співвідношення узгодження теплових потоків пп. 2–3 формули винаходу (kᵢ = 1)."""
+    rows = []
+    for mode, q in s['patent'].items():
+        if mode == 'Заряд':
+            left, right = q['Q2'] + q['Q5'] + q['Q6'] + q['Wв'], q['Q4'] + q['Q9'] + q['Qабс'] + q['Qвтр']
+            reserve = q['Q2a'] - q['Q2']
+        else:
+            left, right = q['Q4'] + q['Q2'] + q['Q5'] + q['Q6'] + q['Wв'], q['Q9'] + q['Qабс'] + q['Qвтр']
+            reserve = q['Q2a'] - q['Q2']
+        rows.append({'Режим бака': mode, 'Q₂ колектор': q['Q2'], 'Q₄ бак': q['Q4'], 'Q₅ ТЕН': q['Q5'], 'Q₆ з довкілля': q['Q6'],
+                     'Вентилятор': q['Wв'], 'Q₉ у довкілля': q['Q9'], 'Qпогл продукт': q['Qабс'], 'Qвтр': q['Qвтр'],
+                     'Ліва частина': left, 'Права частина': right, 'Нев’язка': left - right, 'Невикористаний резерв колектора': reserve})
+    return pd.DataFrame(rows)
+
+
+def stage41_exergy_table(s) -> pd.DataFrame:
+    """Ексергетичний баланс елементів, кВт·год. Стан навколишнього середовища — поточні T та d зовнішнього повітря."""
+    x, e = s['exergy'], s['energy']
+    if x['sun_col'] <= 0:
+        raise ValueError('Для ексергетичного аналізу потрібен розрахунок з exergy=True.')
+    el_out = e['pv'] - e['pv_curt']
+    rows = [
+        ('Сонячний колектор', x['sun_col'], x['col'], 'сонячне випромінювання → теплота води'),
+        ('Бак із PCM і колекторний контур', x['col'] + x['ten_out'] + max(0.0, -x['tank_d']), x['hx_w'] + max(0.0, x['tank_d']), 'теплота (і витрачений запас) → віддача в HX і приріст запасу'),
+        ('Трубчастий електронагрівник', x['ten_in'], x['ten_out'], 'електроенергія → теплота'),
+        ('Теплообмінник вода–повітря', x['hx_w'], x['hx_a'], 'вода → повітря'),
+        ('Рекуператор', x['rec_h'], x['rec_c'], 'відпрацьоване → свіже повітря'),
+        ('Огородження камери', x['ch_wall'], 0.0, 'втрати крізь стінки'),
+        ('Камера з продуктом', x['ch_in'] + x['ch_w'], x['ch_out'] + x['ch_grain'], 'повітря й волога зерна → відпрацьоване повітря'),
+        ('Вентилятор і повітряний тракт', x['fan_in'], x['fan_out'], 'електроенергія → подолання опору'),
+        ('Викид відпрацьованого повітря', x['exh'], 0.0, 'втрата з потоком'),
+        ('Фотоелектричні модулі', x['sun_pv'], el_out, 'випромінювання → використана електроенергія'),
+        ('Акумуляторна батарея', e['bat_loss'], 0.0, 'втрати заряду й розряду'),
+        ('Насоси', x['pump'], 0.0, 'електроенергія → тертя'),
+        ('Контролер і нічне провітрювання', e['ctrl'] + e['fan'] - x['fan_in'], 0.0, 'електроенергія → теплота'),
+    ]
+    t = pd.DataFrame(rows, columns=['Елемент', 'Ексергія на вході', 'Ексергія на виході', 'Перетворення'])
+    t['Деструкція і втрати'] = t['Ексергія на вході'] - t['Ексергія на виході']
+    t['Ексергетичний ККД, %'] = [100 * o / i if i > 1e-9 and o > 0 else float('nan') for i, o in zip(t['Ексергія на вході'], t['Ексергія на виході'])]
+    t['Частка деструкції, %'] = 100 * t['Деструкція і втрати'] / t['Деструкція і втрати'].sum()
+    return t
+
+
+def stage41_overall(s) -> dict:
+    x = s['exergy']
+    sun = x['sun_col'] + x['sun_pv']
+    t = stage41_exergy_table(s)
+    e = s['energy']
+    stored = x['tank_d'] + s['battery_change_kwh'] + x['ch_grain']
+    grid = e['unmet']
+    residual = sun + x['ch_w'] + grid - float(t['Деструкція і втрати'].sum()) - stored
+    return dict(moisture_exergy_kwh=x['ch_w'], stored_exergy_kwh=stored, destroyed_kwh=float(t['Деструкція і втрати'].sum()), residual_kwh=residual,
+                solar_exergy_kwh=sun, evaporation_exergy_kwh=x['evap'], overall_pct=100 * x['evap'] / sun if sun > 0 else float('nan'),
+                drying_pct=100 * x['evap'] / (x['hx_w'] + x['fan_in']) if x['hx_w'] > 0 else float('nan'))
+
+
+# ---- Етап 42 --------------------------------------------------------------------
+def stage42_optimize(b, share, velocities, temperatures, areas, weights, max_spread=2.0, night='Провітрювання', progress=None) -> tuple[pd.DataFrame, dict | None]:
+    """Перебір v, T сушіння та площі колектора; для кожної точки — найменший придатний бак."""
+    # Підкрок 300 с: похибка тривалості й теплоти < 1 % (етап 45).
+    rows, total, done = [], len(velocities) * len(temperatures) * len(areas), 0
+    for tdry in temperatures:
+        for v in velocities:
+            # Менша площа колектора потребує не меншого бака, тому йдемо від найбільшої площі.
+            cap, dead = 0.0, False
+            for a in sorted(areas, reverse=True):
+                done += 1
+                if progress:
+                    progress(done / total)
+                r = None
+                if not dead:
+                    try:
+                        r = stage39_size_tank(b, share, cap_from=cap, night=night, v=v, tdry=tdry, area=a)
+                    except ValueError:
+                        r = None
+                if r is None:
+                    dead = True
+                    rows.append(dict(v=v, tdry=tdry, area=a, feasible=False))
+                    continue
+                d, _, s = r
+                cap = d['cap_kwh']
+                e, m = s['energy'], s['water_evaporated_kg']
+                rows.append(dict(v=v, tdry=tdry, area=a, feasible=True, tank_l=d['tank']['tank_internal_volume_m3'] * 1000, vw=d['vw'], mpcm=d['mpcm'],
+                    hours=s['drying_hours'], sec=(e['hx'] + e['load']) / m, spread=s['moisture_spread_pct'], fan_w=d['aero']['fan_w'],
+                    tg_max=s['max_grain_temp_c'], uniform=s['moisture_spread_pct'] <= max_spread and s['max_grain_temp_c'] <= b['tmax_prod'] + 1e-9))
+    t = pd.DataFrame(rows)
+    if 'uniform' not in t or not t['feasible'].any():
+        return t, None
+    t['uniform'] = t['uniform'].fillna(False).astype(bool)
+    pool = t[t['feasible'] & t['uniform']]
+    if pool.empty:
+        return t, None
+    keys = {'sec': 'sec', 'hours': 'hours', 'area': 'area', 'tank_l': 'tank_l'}
+    vals = pool[list(keys)].to_numpy(dtype=float)
+    pareto = [not any((o <= q + 1e-12).all() and (o < q - 1e-12).any() for o in vals) for q in vals]
+    t['pareto'] = False
+    t.loc[pool.index, 'pareto'] = pareto
+    front = t[t['pareto']]
+    score = pd.Series(0.0, index=front.index)
+    for k in keys:
+        lo, hi = front[k].min(), front[k].max()
+        score += weights[k] * ((front[k] - lo) / (hi - lo) if hi > lo else 0.0) ** 2
+    t['score'] = float('nan')
+    t.loc[front.index, 'score'] = score ** 0.5
+    best = t.loc[t['score'].idxmin()].to_dict()
+    return t, best
+
+
+STAGE42_UNCERTAINTY = {
+    'g': ('Сонячне випромінювання NASA', 0.10, '±10 % відн.'), 'ta': ('Температура зовнішнього повітря', 1.0, '±1 К'),
+    'k': ('Коефіцієнт Page k', 0.10, '±10 % відн.'), 'x0': ('Початкова вологість', 0.5, '±0,5 % w.b.'),
+    'eta0': ('η₀ колектора', 0.03, '±3 % відн.'), 'a1': ('a₁ колектора', 0.10, '±10 % відн.'), 'ua': ('UA теплообмінника', 0.15, '±15 % відн.'),
+    'eps': ('Ефективність рекуператора', 0.05, '±0,05 абс.'), 'dp': ('Опір повітряного тракту', 0.20, '±20 % відн.'),
+    'latent': ('Теплота плавлення PCM', 0.10, '±10 % відн.')}
+STAGE42_ABSOLUTE = ('ta', 'x0', 'eps')
+
+
+def stage42_outputs(s) -> dict:
+    e = s['energy']
+    return {'Тривалість сушіння, год': s['drying_hours'], 'SEC, кВт·год/кг': (e['hx'] + e['load']) / max(1e-9, s['water_evaporated_kg']),
+            'Покриття теплоти, %': s['heat_coverage_pct'], 'Очікування нагріву, год': s['waiting_hours'],
+            'Кінцева вологість, % w.b.': s['final_moisture_wb_pct']}
+
+
+def stage42_scaled(b, z: dict) -> dict:
+    """Застосовує відхилення (у стандартних похибках) до вихідних даних без повторного збирання."""
+    f = {k: z.get(k, 0.0) * STAGE42_UNCERTAINTY[k][1] for k in STAGE42_UNCERTAINTY}
+    m = lambda k: max(0.05, 1 + f[k])
+    c = dict(b)
+    c['g'], c['gpv'] = [q * m('g') for q in b['g']], [q * m('g') for q in b['gpv']]
+    c['ta'] = [q + f['ta'] for q in b['ta']]
+    c['k_scale'], c['ua_scale'], c['dp_scale'] = b['k_scale'] * m('k'), b['ua_scale'] * m('ua'), b['dp_scale'] * m('dp')
+    c['col'] = dict(b['col'], eta0=b['col']['eta0'] * m('eta0'), a1_w_m2_k=b['col']['a1_w_m2_k'] * m('a1'))
+    c['cfg'] = dict(b['cfg'], pcm_latent_kj_kg=b['cfg']['pcm_latent_kj_kg'] * m('latent'))
+    w0 = b['x0'] / (1 + b['x0']) + f['x0'] / 100
+    c['md'], c['x0'] = b['mass'] * (1 - w0), w0 / (1 - w0)
+    c['eps_shift'] = f['eps']
+    return c
+
+
+def stage42_run_scaled(b, d, z, substep=600.0, night='Провітрювання') -> dict:
+    """Те саме обладнання за інших вихідних даних."""
+    c = stage42_scaled(b, z)
+    dd = dict(d, eps=min(0.95, max(0.0, d['eps'] + c['eps_shift'])), cfg=dict(d['cfg'], pcm_latent_kj_kg=c['cfg']['pcm_latent_kj_kg']))
+    dd['aero'] = dict(d['aero'], fan_w=d['aero']['fan_w'] * c['dp_scale'] / b['dp_scale'])
+    return stage42_outputs(simulate_dryer_stage38(c, dd, night=night, max_substep_s=substep)[1])
+
+
+def stage42_sensitivity(b, d, night='Провітрювання') -> pd.DataFrame:
+    base = stage42_run_scaled(b, d, {}, night=night)
+    rows = []
+    for k, (name, _, txt) in STAGE42_UNCERTAINTY.items():
+        lo, hi = stage42_run_scaled(b, d, {k: -1.0}, night=night), stage42_run_scaled(b, d, {k: 1.0}, night=night)
+        rows.append(dict({'Параметр': name, 'Відхилення': txt}, **{f'Δ {o} (−)': lo[o] - base[o] for o in base}, **{f'Δ {o} (+)': hi[o] - base[o] for o in base}))
+    return pd.DataFrame(rows)
+
+
+def stage42_monte_carlo(b, d, n=100, seed=1, night='Провітрювання', progress=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Latin hypercube, нормальні розподіли, обмежені ±2,5σ."""
+    import numpy as np
+    from statistics import NormalDist
+    rng = np.random.default_rng(seed)
+    keys = list(STAGE42_UNCERTAINTY)
+    inv = NormalDist().inv_cdf
+    u = np.column_stack([(rng.permutation(n) + rng.random(n)) / n for _ in keys])
+    rows = []
+    for i in range(n):
+        z = {k: float(np.clip(inv(min(1 - 1e-9, max(1e-9, u[i, j]))), -2.5, 2.5)) for j, k in enumerate(keys)}
+        rows.append(stage42_run_scaled(b, d, z, night=night))
+        if progress:
+            progress((i + 1) / n)
+    t = pd.DataFrame(rows)
+    q = t.quantile([0.05, 0.5, 0.95]).T
+    q.columns = ['5 %', 'Медіана', '95 %']
+    q.insert(0, 'Середнє', t.mean())
+    q['Станд. відхилення'] = t.std()
+    return t, q.reset_index(names='Показник')
+
+
+# ---- Етапи 43–45 ------------------------------------------------------------------
+def stage43_fit_collector(df: pd.DataFrame) -> dict:
+    """η₀, a₁, a₂ методом найменших квадратів: q = η₀G − a₁ΔT − a₂ΔT² (ΔT від середньої T теплоносія)."""
+    miss = [x for x in ('G', 'Tm', 'Ta', 'q') if x not in df]
+    if miss:
+        raise ValueError('У файлі немає стовпців: ' + ', '.join(miss) + '.')
+    import numpy as np
+    d = df[['G', 'Tm', 'Ta', 'q']].apply(pd.to_numeric, errors='coerce').dropna()
+    if len(d) < 6:
+        raise ValueError('Потрібно щонайменше 6 точок G, Tm, Ta, q.')
+    dt = (d['Tm'] - d['Ta']).to_numpy()
+    a = np.column_stack([d['G'], -dt, -dt * dt])
+    c, _, rank, _ = np.linalg.lstsq(a, d['q'].to_numpy(), rcond=None)
+    if rank < 3:
+        raise ValueError('Дослід не розділяє η₀, a₁ та a₂: потрібні різні ΔT та G.')
+    err = d['q'].to_numpy() - a @ c
+    se = np.sqrt(np.diag(np.linalg.inv(a.T @ a)) * (err @ err) / max(1, len(d) - 3))
+    return dict(eta0=c[0], a1=c[1], a2=c[2], se_eta0=se[0], se_a1=se[1], se_a2=se[2], rmse=float(np.sqrt(np.mean(err ** 2))), points=len(d))
+
+
+def stage43_fit_page(df: pd.DataFrame) -> dict:
+    """k та n моделі Page з лінеаризації ln(−ln MR) = ln k + n ln t."""
+    miss = [x for x in ('t_min', 'MR') if x not in df]
+    if miss:
+        raise ValueError('У файлі немає стовпців: ' + ', '.join(miss) + '.')
+    import numpy as np
+    d = df[['t_min', 'MR']].apply(pd.to_numeric, errors='coerce').dropna()
+    d = d[(d['t_min'] > 0) & (d['MR'] > 0) & (d['MR'] < 1)]
+    if len(d) < 4:
+        raise ValueError('Потрібно щонайменше 4 точки t_min > 0 та 0 < MR < 1.')
+    n, lk = np.polyfit(np.log(d['t_min']), np.log(-np.log(d['MR'])), 1)
+    fit = np.exp(-np.exp(lk) * d['t_min'] ** n)
+    return dict(k=float(np.exp(lk)), n=float(n), rmse=float(np.sqrt(np.mean((d['MR'] - fit) ** 2))), points=len(d))
+
+
+STAGE44_COLUMNS = {'moisture_wb_pct': 'Вологість зерна, % w.b.', 'air_in_c': 'T повітря перед продуктом, °C', 'air_out_c': 'T повітря після продукту, °C',
+                   'air_out_rh_pct': 'RH після продукту, %', 'grain_temp_c': 'T зерна, °C', 'water_temp_c': 'T води в баку, °C',
+                   'pcm_temp_c': 'T PCM, °C', 'pv_kw': 'Потужність ФЕМ, кВт', 'electric_load_kw': 'Електроспоживання, кВт', 'battery_soc_pct': 'SOC АКБ, %'}
+
+
+def stage44_template(profile: pd.DataFrame) -> pd.DataFrame:
+    t = profile.loc[profile['phase'] == 'Робочий цикл', []].copy()
+    t.index.name = 'time_local'
+    for c in STAGE44_COLUMNS:
+        t[c] = ''
+    return t.reset_index()
+
+
+def stage45_compare(profile: pd.DataFrame, measured: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """MBE, RMSE, nRMSE, MAPE та R² у моменти вимірювань."""
+    import numpy as np
+    if 'time_local' not in measured:
+        raise ValueError('У файлі немає стовпця time_local.')
+    m = measured.copy()
+    ts = pd.to_datetime(m['time_local'], errors='coerce')
+    tz = profile.index.tz
+    ts = ts.dt.tz_localize(tz) if ts.dt.tz is None else ts.dt.tz_convert(tz)
+    m = m[ts.notna().to_numpy()]
+    m.index = pd.DatetimeIndex(ts[ts.notna()])
+    m = m.sort_index()
+    rows, joined = [], pd.DataFrame(index=m.index)
+    for c, name in STAGE44_COLUMNS.items():
+        if c not in m:
+            continue
+        y = pd.to_numeric(m[c], errors='coerce')
+        src = pd.to_numeric(profile[c], errors='coerce').dropna()
+        inside = (m.index >= src.index.min()) & (m.index <= src.index.max()) if len(src) else [False] * len(m)
+        y = y[inside].dropna()
+        if len(y) < 3:
+            continue
+        idx = src.index.union(y.index)
+        f = src.reindex(idx).interpolate('time').reindex(y.index)
+        f = f[~f.index.duplicated()].reindex(y.index)
+        e = f - y
+        ss = float(((y - y.mean()) ** 2).sum())
+        rng = float(y.max() - y.min())
+        rows.append({'Величина': name, 'Точок': len(y), 'MBE': e.mean(), 'RMSE': float(np.sqrt((e ** 2).mean())),
+                     'nRMSE, % розмаху': 100 * float(np.sqrt((e ** 2).mean())) / rng if rng > 0 else float('nan'),
+                     'MAPE, %': 100 * float((e.abs() / y.abs().where(y.abs() > 1e-9)).mean()), 'R²': 1 - float((e ** 2).sum()) / ss if ss > 0 else float('nan')})
+        joined[name + ' — дослід'], joined[name + ' — модель'] = y, f
+    if not rows:
+        raise ValueError('Не знайдено жодної величини з трьома й більше вимірюваннями в межах часу моделі.')
+    return pd.DataFrame(rows), joined
+
+
+def stage45_cross_check(profile, state) -> pd.DataFrame:
+    """Незалежне порівняння середньої вологості зі зональною моделлю етапу 15 за однакової швидкості й T."""
+    a = state['coupled_drying_profile']
+    a = a[a['active_drying_command'].fillna(False).astype(bool)]
+    a = a.set_index('time_local') if 'time_local' in a else a
+    m = profile.loc[profile['fan_on'], ['moisture_wb_pct', 'air_out_c']]
+    j = m.join(a[['zonal_average_moisture_end_wb_pct', 'zonal_air_outlet_temp_c']], how='inner')
+    j['Різниця вологості, % w.b.'] = j['moisture_wb_pct'] - j['zonal_average_moisture_end_wb_pct']
+    return j.rename(columns={'moisture_wb_pct': 'Вологість, етап 38', 'zonal_average_moisture_end_wb_pct': 'Вологість, етап 15',
+                             'air_out_c': 'T на виході, етап 38', 'zonal_air_outlet_temp_c': 'T на виході, етап 15'})
+
+
+def stage45_verification(b, d, night='Провітрювання') -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Верифікація без експерименту: збіжність за кроком і замикання балансів."""
+    rows = []
+    for sub in (600.0, 300.0, 120.0, 60.0):
+        s = simulate_dryer_stage38(b, d, night=night, max_substep_s=sub)[1]
+        rows.append({'Підкрок, с': s['substep_s'], 'Тривалість сушіння, год': s['drying_hours'], 'Теплота HX, кВт·год': s['energy']['hx'],
+                     'Випарувано води, кг': s['water_evaporated_kg'], 'T води в кінці, °C': s['final_water_c'],
+                     'Нев’язка бака, кВт·год': s['residual_tank_kwh'], 'Нев’язка камери, кВт·год': s['residual_chamber_kwh'],
+                     'Нев’язка стінки, кВт·год': s['residual_wall_kwh'], 'Нев’язка електрики, кВт·год': s['residual_electric_kwh'],
+                     'Нев’язка води, кг': s['residual_water_kg']})
+    t = pd.DataFrame(rows)
+    ref = t.iloc[-1]
+    diff = pd.DataFrame([{'Підкрок, с': r['Підкрок, с'], **{f'{c}: відхилення від 60 с, %': 100 * (r[c] - ref[c]) / ref[c]
+                         for c in ('Тривалість сушіння, год', 'Теплота HX, кВт·год', 'Випарувано води, кг')}} for _, r in t.iterrows()])
+    return t, diff
+
+
+# ---- Експорт (Додаток А) --------------------------------------------------------------
+EXPORT_STAGES = (
+    ('Етапи 1–5', 'mass_balance'), ('Етапи 6–8', 'weather_model'), ('Етап 9', 'psychro_model'), ('Етап 10', 'required_moisture_removal_profile'),
+    ('Етап 11', 'dryer_geometry'), ('Етап 12', 'kinetic_model_definition'), ('Етап 13', 'equilibrium_moisture_profile'),
+    ('Етап 14', 'heat_mass_transfer_input_profile'), ('Етап 15', 'coupled_drying_profile'), ('Етап 16', 'drying_performance_summary'),
+    ('Етап 17', 'air_heating_profile'), ('Етап 18', 'evaporation_energy_profile'), ('Етап 19', 'product_heating_summary'),
+    ('Етап 20', 'construction_thermal_capacity_summary'), ('Етап 21', 'heat_loss_profile'), ('Етап 22', 'recuperation_profile'),
+    ('Етап 23', 'heat_balance_profile'), ('Етап 24', 'stage24_corrected_heat_balance_profile'), ('Етап 25', 'stage25_collector_profile'),
+    ('Етап 26', 'stage26_load_profile'), ('Етап 27', 'stage27_design_cfg'), ('Етап 28', 'stage28_sizing_table'), ('Етап 29', 'stage29_verified_profile'),
+    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'),
+    ('Етап 41', 'stage41_table'), ('Етап 42: оптимізація', 'stage42_table'), ('Етап 42: невизначеність', 'stage42_mc_summary'),
+    ('Етап 43', 'stage43_fits'), ('Етапи 44–45', 'stage45_metrics'), ('Етап 45: верифікація', 'stage45_verification'), ('Етап 46', 'stage46_summary_table'))
+
+
+def build_export_zip(state: dict) -> bytes:
+    """ZIP зі знімком стану: CSV, Excel, JSON, наявність етапів, діагностика NaN/Inf. Нічого не перераховує."""
+    import importlib.util
+    import json
+    import zipfile
+    from datetime import timezone
+    import numpy as np
+
+    def plain(v):
+        if isinstance(v, dict):
+            return {str(k): plain(q) for k, q in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [plain(q) for q in v]
+        if isinstance(v, (np.integer, np.floating, np.bool_)):
+            v = v.item()
+        if isinstance(v, float) and not np.isfinite(v):
+            return None
+        return v if isinstance(v, (int, float, str, bool, type(None))) else str(v)
+
+    def naive(df):
+        out = df.reset_index() if df.index.name or not isinstance(df.index, pd.RangeIndex) else df.copy()
+        for c in out.columns:
+            if isinstance(out[c].dtype, pd.DatetimeTZDtype):
+                out[c] = out[c].dt.tz_localize(None)
+        out.columns = [str(c) for c in out.columns]
+        return out
+
+    frames = {k: v for k, v in state.items() if isinstance(v, pd.DataFrame)}
+    dicts = {k: v for k, v in state.items() if isinstance(v, dict)}
+    avail = pd.DataFrame([{'Етап': a, 'Ключ': k, 'Наявний': 'так' if k in state else 'ні'} for a, k in EXPORT_STAGES])
+    diag = []
+    for k, f in frames.items():
+        for c in f.columns:
+            s = pd.to_numeric(f[c], errors='coerce') if f[c].dtype.kind in 'fiu' else None
+            if s is None:
+                continue
+            a = s.to_numpy(dtype=float)
+            bad = ~np.isfinite(a)
+            if bad.any():
+                diag.append({'Таблиця': k, 'Стовпець': str(c), 'NaN': int(np.isnan(a).sum()), '+Inf': int(np.isposinf(a).sum()),
+                             '−Inf': int(np.isneginf(a).sum()), 'Перші рядки': ', '.join(map(str, f.index[bad][:3]))})
+    inv = pd.DataFrame([{'Ключ': str(k), 'Тип': type(v).__name__, 'Експорт': 'CSV і Excel' if k in frames else 'JSON' if k in dicts else 'перелік'}
+                        for k, v in state.items()])
+    stamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+    n_ok = int((avail['Наявний'] == 'так').sum())
+    readme = (f'# Результати моделі сонячної сушарки\n\nСформовано: {stamp}\n\nНаявні результати: {n_ok} з {len(avail)} (див. availability.csv).\n\n'
+              'Архів є знімком поточної сесії: розрахунки не повторювалися, пропуски не замінено нулями.\n'
+              'NaN у diagnostics.csv не завжди помилка: частина величин визначена лише вдень або лише вночі.\n'
+              'Перед поширенням переглянь склад архіву: він містить координати й вихідні дані.\n')
+    buf, xl = BytesIO(), BytesIO()
+    used = set()
+    has_excel = importlib.util.find_spec('openpyxl') is not None
+    if has_excel:
+        with pd.ExcelWriter(xl, engine='openpyxl') as wr:
+            avail.to_excel(wr, sheet_name='Наявність', index=False)
+            for k, f in frames.items():
+                if len(f) > 1_000_000 or f.shape[1] > 16_000:
+                    continue
+                name = re.sub(r'[\[\]:*?/\\]', '_', k)[:28]
+                while name in used:
+                    name = name[:25] + f'_{len(used) % 100}'
+                used.add(name)
+                naive(f).to_excel(wr, sheet_name=name, index=False)
+    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('README.md', readme)
+        if has_excel:
+            z.writestr('excel/Solar_Dryer_Results.xlsx', xl.getvalue())
+        for k, f in frames.items():
+            z.writestr(f"csv/{re.sub(r'[^0-9A-Za-z_]', '_', k)}.csv", naive(f).to_csv(index=False).encode('utf-8-sig'))
+        z.writestr('inputs_and_summaries.json', json.dumps(plain(dicts), ensure_ascii=False, indent=1))
+        for name, f in (('availability.csv', avail), ('diagnostics.csv', pd.DataFrame(diag)), ('session_inventory.csv', inv)):
+            z.writestr(name, f.to_csv(index=False).encode('utf-8-sig'))
+        z.writestr('report_summary.json', json.dumps({'created_utc': stamp, 'tables': len(frames), 'dicts': len(dicts), 'stages_available': n_ok,
+                                                      'stages_total': len(avail), 'columns_with_nan_or_inf': len(diag)}, ensure_ascii=False, indent=1))
+    return buf.getvalue()
+
+
+# ---- Формули етапів 30–46 ---------------------------------------------------------------
+# Розмітка: _{…} нижній, ^{…} верхній індекс; $…$ — змінна в тексті позначень.
+STAGE_TITLES = {
+    30: 'Теплообмінник «тепловий акумулятор → сушильний агент»', 31: 'Аеродинамічний і гідравлічний розрахунки',
+    32: 'Вироблення електроенергії фотоелектричними модулями', 33: 'Електричні навантаження та їхні графіки',
+    34: 'Акумуляторна батарея та змінний SOC', 35: 'Алгоритм керування енергетичними потоками',
+    36: 'Нічна термогігрометрична модель камери', 37: 'Спряжений ітераційний розрахунок', 38: 'Єдина часова модель і баланси енергії',
+    39: 'Підбір обладнання й технічна здійсненність', 40: 'Енергетичні показники та продуктивність', 41: 'Ексергетичний аналіз',
+    42: 'Оптимізація, чутливість і невизначеність', 43: 'Експериментальні дослідження компонентів', 44: 'Інтегральний експеримент установки',
+    45: 'Верифікація й валідація моделі', 46: 'Фінальний розрахунок і підсумок'}
+
+STAGE_FORMULAS = {
+    30: [
+        ('30.1', 'потрібна теплова потужність HX', 'Q̇_{HX}=ṁ_{a}c_{p,a}(T_{суш}−T_{рек})+Q̇_{кам→стінка}',
+         '$ṁ_{a}$ — витрата сухого повітря, кг/с; $c_{p,a}$ — теплоємність вологого повітря, кДж/(кг·К); $T_{суш}$ — температура сушіння, °C; $T_{рек}$ — температура свіжого повітря після рекуператора, °C.'),
+        ('30.2', 'витрата води через HX', 'ṁ_{в}=K_{HX}Q̇_{HX}/(c_{p,в}ΔT_{в})',
+         '$K_{HX}$ — запас потужності; $ΔT_{в}$ — охолодження води в HX, К.'),
+        ('30.3', 'кількість одиниць переносу та відношення водяних еквівалентів', 'NTU=UA/C_{min},    C_{r}=C_{min}/C_{max},    C=ṁc_{p}',
+         '$UA$ — теплопередавальна здатність HX, кВт/К; $C_{min}$, $C_{max}$ — менший і більший водяні еквіваленти повітря та води, кВт/К.'),
+        ('30.4', 'ефективність перехресної течії', 'ε=1−exp{(NTU^{0,22}/C_{r})[exp(−C_{r}NTU^{0,78})−1]}',
+         '$ε$ — ефективність HX; обидва потоки не перемішуються.'),
+        ('30.5', 'найбільша потужність за поточної температури бака', 'Q̇_{HX,max}=εC_{min}(T_{в}−T_{рек})',
+         '$T_{в}$ — температура води в баку, °C. Обчислюється на кожному кроці часу.'),
+        ('30.6', 'перевірка через середній логарифмічний напір і площа', 'ΔT_{лог}=(ΔT_{1}−ΔT_{2})/ln(ΔT_{1}/ΔT_{2}),    A_{HX}=UA/U',
+         '$ΔT_{1}$, $ΔT_{2}$ — різниці температур на кінцях HX, К; $U$ — коефіцієнт теплопередачі, Вт/(м²·К).')],
+    31: [
+        ('31.1', 'опір зернового шару', 'Δp_{ш}/δ_{ш}=a·v^{2}/ln(1+b·v),    a=2,70·10^{4},    b=8,77',
+         '$Δp_{ш}$ — втрата тиску в шарі, Па; $δ_{ш}$ — дійсна товщина шару пшениці, м; $v$ — швидкість повітря, м/с. Область даних: 0,0056–0,203 м/с.'),
+        ('31.2', 'товщина шару за насипною густиною', 'δ_{ш}=m_{0}/(ρ_{нас}A_{суш})', '$m_{0}$ — маса партії, кг; $A_{суш}$ — площа лотків, м².'),
+        ('31.3', 'коефіцієнт тертя', 'λ=0,25/[lg(Δ/(3,7d)+5,74/Re^{0,9})]^{2}', '$Δ$ — шорсткість, м; $d$ — діаметр, м. Для $Re$ < 2300: $λ$ = 64/$Re$.'),
+        ('31.4', 'втрата тиску в каналі або трубі', 'Δp=(λL/d+Σζ)ρv^{2}/2', '$L$ — довжина, м; $Σζ$ — сума місцевих опорів.'),
+        ('31.5', 'повний опір повітряного тракту', 'Δp_{Σ}=Δp_{ш}+Δp_{сіт}+Δp_{HX}+2Δp_{рек}+Δp_{пов}',
+         'Один вентилятор на виході з камери долає опір усього тракту; рекуператор ураховано двічі — за двома каналами.'),
+        ('31.6', 'електрична потужність вентилятора й насоса', 'P=K_{p}V̇Δp/η', '$K_{p}$ — запас за тиском (для вентилятора); $V̇$ — витрата, м³/с; $η$ — повний ККД.')],
+    32: [
+        ('32.1', 'температура фотоелемента', 'T_{фе}=T_{a}+(NOCT−20)G_{POA}/800', '$G_{POA}$ — опромінення площини ФЕМ, Вт/м² (формули 25.1–25.4); $NOCT$ — номінальна робоча температура, °C.'),
+        ('32.2', 'потужність ФЕМ', 'P_{ФЕМ}=P_{пік}(G_{POA}/1000)[1+γ(T_{фе}−25)]η_{DC}', '$P_{пік}$ — пікова потужність, кВт; $γ$ — температурний коефіцієнт, 1/К; $η_{DC}$ — ККД тракту постійного струму.')],
+    33: [
+        ('33.1', 'електричне навантаження', 'P_{нав}=P_{контр}+P_{вент}+P_{нас,кол}+P_{нас,HX}+P_{ТЕН}', 'Кожен доданок діє лише тоді, коли відповідний пристрій увімкнув алгоритм етапу 35.'),
+        ('33.2', 'спожита електроенергія', 'E_{ел}=ΣP_{нав,k}Δt', '$Δt$ — крок часу, год.')],
+    34: [
+        ('34.1', 'заряд і розряд АКБ', 'E_{АКБ,k+1}=E_{АКБ,k}+η_{з}P_{з}Δt−P_{р}Δt/η_{р}', '$P_{з}$, $P_{р}$ — потужності заряду й розряду, кВт; $η_{з}$, $η_{р}$ — відповідні ККД.'),
+        ('34.2', 'стан заряду та обмеження', 'SOC=E_{АКБ}/E_{ном},    1−DOD≤SOC≤1,    P_{з},P_{р}≤C_{rate}E_{ном}', '$DOD$ — допустима глибина розряду; $C_{rate}$ — допустимий струм у частках ємності.'),
+        ('34.3', 'потрібна енергоємність', 'E_{ном}≥P_{кр}τ_{авт}/(DOD·η_{р})', '$P_{кр}$ — потужність вентилятора, насосів і контролера, кВт; $τ_{авт}$ — час автономної роботи, год. ФЕМ — найменша кількість модулів без дефіциту за розрахункової погоди.')],
+    35: [
+        ('35.1', 'увімкнення заряду', 'q̇_{u}(T_{в})≥q̇_{вкл}  і  T_{в}<T_{max}', '$q̇_{u}$ — питома корисна потужність колектора за поточної температури бака, Вт/м². Після заповнення бака насос вмикається знову, коли $T_{в}$ знизиться на заданий гістерезис.'),
+        ('35.2', 'увімкнення сушіння й розряду', 'X̄>X_{кін}  і  T_{вх}≥T_{вх,min}', '$X̄$ — середній вологовміст партії; $T_{вх}$ — досяжна температура повітря перед продуктом, °C.'),
+        ('35.3', 'увімкнення ТЕН', 'T_{в}<T_{суш}+ΔT_{HX,розр}  і  (P_{ФЕМ}>P_{нав}  або  SOC>SOC_{ТЕН})', 'ТЕН працює лише до завершення сушіння партії та не раніше заданого випередження.'),
+        ('35.4', 'режим заряду: узгодження потоків за заявкою', 'Q_{2}k_{2}+Q_{6}k_{6}≥Q_{4}k_{4}+Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{2}$ — теплота колектора; $Q_{6}$ — теплота повітря з довкілля; $Q_{4}$ — накопичена баком; $Q_{9}$ — повернена в довкілля; $Q_{погл}$ — поглинута продуктом; $Q_{втр}$ — втрати.'),
+        ('35.5', 'режим розряду: узгодження потоків за заявкою', 'Q_{4}k_{4}+Q_{5}k_{5}+Q_{6}k_{6}≥Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{4}$ — теплота, віддана баком; $Q_{5}$ — теплота ТЕН. У моделі всі $k_{i}$ = 1, теплоту вентилятора й колектора під час розряду враховано окремо.')],
+    36: [
+        ('36.1', 'активність води зерна (обернена формула 13.1)', 'a_{w}=r/(1+r),    r=[X/(C_{1}+C_{2}T_{p})]^{C_{3}}', '$a_{w}$ — рівноважна відносна вологість повітря над зерном, частка.'),
+        ('36.2', 'вологовміст повітря камери', 'd_{кам}=(β_{з}A_{з}d_{з}+ṁ_{вент}d_{a}+Σβ_{ст}A_{ст}d_{нас,ст})/(β_{з}A_{з}+ṁ_{вент}+Σβ_{ст}A_{ст})', '$β=h/c_{p}$ — коефіцієнт масовіддачі за аналогією Льюїса, кг/(м²·с); стінка входить до сум лише тоді, коли на ній конденсується волога.'),
+        ('36.3', 'температура повітря камери', 'T_{кам}=(Q̇_{HX}+h_{з}A_{з}T_{p}+Σh_{ст}A_{ст}T_{ст}+ṁ_{вент}c_{p}T_{a})/(h_{з}A_{з}+Σh_{ст}A_{ст}+ṁ_{вент}c_{p})', '$T_{ст}$ — температура внутрішньої поверхні огородження, °C.'),
+        ('36.4', 'запас до конденсації', 'ΔT_{конд}=T_{ст}−T_{dp}(d_{кам})', 'Провітрювання вмикається, якщо $ΔT_{конд}$ менше за заданий запас.'),
+        ('36.5', 'маса конденсату', 'Δm_{конд}=β_{ст}A_{ст}max(d_{кам}−d_{нас,ст};0)Δt', '$d_{нас,ст}$ — вологовміст насиченого повітря за температури стінки, кг/кг.'),
+        ('36.6', 'зміна вологості зерна вночі', 'm_{ср}ΔX=−ṁ_{вент}(d_{кам}−d_{a})Δt−Δm_{конд}', 'Додатний $ΔX$ означає регідратацію зерна.')],
+    37: [
+        ('37.1', 'тепловий баланс зони зерна', '(C_{p}/Δt)(T_{p}′−T_{p})=ε_{з}ṁ_{a}c_{p,a}(T_{a}−T_{p}′)−ṁ_{вип}h_{fg}(T_{p}′)', '$C_{p}$ — теплоємність зерна в зоні, кДж/К; $T_{p}′$ — температура зерна наприкінці кроку, °C.'),
+        ('37.2', 'ефективність теплообміну повітря із зерном у зоні', 'ε_{з}=1−exp[−h_{p}A_{p}/(ṁ_{a}c_{p,a})]', '$h_{p}$ — за Wakao [8], як на етапі 24; $A_{p}$ — поверхня зерна в зоні, м².'),
+        ('37.3', 'умова насичення', 'd_{вих}≤d_{нас}(T_{вих})', 'Якщо повітря насичується, випаровування в зоні зменшується.'),
+        ('37.4', 'критерій збіжності', '|T_{вих}^{(j+1)}−T_{вих}^{(j)}|<0,01 К', 'Ітерація зв’язує вихід камери, рекуператор, HX, стінку та зерно.')],
+    38: [
+        ('38.1', 'баланс бака', 'ΔU_{бак}=E_{кол}+E_{ТЕН}−E_{HX}−E_{втр,бак}', '$U_{бак}$ — внутрішня енергія води й PCM.'),
+        ('38.2', 'баланс камери', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}', '$H_{пов}$ — ентальпія потоку повітря з водяною парою.'),
+        ('38.3', 'баланс шини постійного струму', 'E_{ФЕМ}+E_{дефіцит}=E_{нав}+E_{надл}+E_{втр,АКБ}+ΔE_{АКБ}', '$E_{надл}$ — невикористана енергія ФЕМ.')],
+    39: [
+        ('39.1', 'умова достатності бака', 'τ_{очік}=0  і  1−E_{HX}/E_{потр}≤δ', '$τ_{очік}$ — час, коли сушіння чекає на теплоту; $δ$ — допустима частка непокритої потреби. Береться найменша енергоємність, що виконує умову за розрахункової погоди.'),
+        ('39.2', 'потужність ТЕН', 'P_{ТЕН}≥k_{ТЕН}E_{потр}/τ_{вип}', '$k_{ТЕН}$ — частка потреби партії; $τ_{вип}$ — випередження, год.')],
+    40: [
+        ('40.1', 'питомі витрати енергії', 'SEC=(E_{HX}+E_{ел})/Δm_{в}', 'кВт·год на 1 кг видаленої води; $E_{ел}$ — електроенергія вентилятора, насосів і контролера за весь ряд.'),
+        ('40.2', 'питоме вологовидалення', 'SMER=Δm_{в}/(E_{HX}+E_{ел})', 'кг води на 1 кВт·год.'),
+        ('40.3', 'ККД сушіння', 'η_{суш}=Δm_{в}h_{fg}/(E_{HX}+E_{ел})', '$h_{fg}$ — теплота пароутворення, кВт·год/кг.'),
+        ('40.4', 'частка сонячної теплоти', 'f_{с}=E_{кол}/(E_{кол}+E_{ТЕН})', 'ТЕН також живиться від ФЕМ, тому зовнішньої енергії установка не споживає.')],
+    41: [
+        ('41.1', 'питома ексергія вологого повітря', 'e_{x}=(c_{p,a}+c_{p,v}d)[T−T_{0}−T_{0}ln(T/T_{0})]+R_{a}T_{0}{(1+1,608d)ln[(1+1,608d_{0})/(1+1,608d)]+1,608d·ln(d/d_{0})}', '$T_{0}$, $d_{0}$ — поточні параметри зовнішнього повітря; температури в К.'),
+        ('41.2', 'ексергія сонячного випромінювання (Petela)', 'Ex_{с}=AG_{POA}[1−4T_{0}/(3T_{с})+(T_{0}/T_{с})^{4}/3]', '$T_{с}$ = 5777 К.'),
+        ('41.3', 'ексергія теплового потоку', 'Ex_{Q}=Q(1−T_{0}/T)', '$T$ — температура, за якої передається теплота, К.'),
+        ('41.4', 'деструкція ексергії елемента', 'Ex_{д}=ΣEx_{вх}−ΣEx_{вих},    η_{ex}=ΣEx_{вих}/ΣEx_{вх}', 'Для розсіювальних елементів $η_{ex}$ не визначається.')],
+    42: [
+        ('42.1', 'цільова функція', 'F=[Σw_{i}((f_{i}−f_{i,min})/(f_{i,max}−f_{i,min}))^{2}]^{1/2}→min', '$f_{i}$ — SEC, тривалість сушіння, площа колектора, об’єм бака; $w_{i}$ — вагові коефіцієнти. Мінімум шукається серед варіантів Парето.'),
+        ('42.2', 'обмеження', '0,15≤v≤1,00 м/с,    ΔW_{шарів}≤ΔW_{доп},    T_{p}≤T_{p,max}', '$ΔW_{шарів}$ — різниця вологості останнього й першого шарів, % w.b.'),
+        ('42.3', 'чутливість', 'Δy_{i}=y(x_{i}±u_{i})−y(x_{i})', '$u_{i}$ — прийнята невизначеність вихідної величини; обладнання незмінне.')],
+    43: [
+        ('43.1', 'параметри колектора з досліду', 'q̇_{u}=η_{0}G−a_{1}(T_{m}−T_{a})−a_{2}(T_{m}−T_{a})^{2}', 'Найменші квадрати за виміряними $G$, $T_{m}$, $T_{a}$, $q̇_{u}$.'),
+        ('43.2', 'параметри моделі Page з досліду', 'ln(−ln MR)=ln k+n·ln t', '$MR$ — безрозмірна вологість; $t$ — час, хв.')],
+    44: [],
+    45: [
+        ('45.1', 'середнє зміщення та середньоквадратична похибка', 'MBE=Σ(y_{м}−y_{д})/N,    RMSE=[Σ(y_{м}−y_{д})^{2}/N]^{1/2}', '$y_{м}$, $y_{д}$ — значення моделі та досліду в той самий момент часу.'),
+        ('45.2', 'коефіцієнт детермінації', 'R^{2}=1−Σ(y_{м}−y_{д})^{2}/Σ(y_{д}−ȳ_{д})^{2}', '$ȳ_{д}$ — середнє дослідне значення.')],
+    46: [],
+}
+
+
+def stage_markup_to_latex(text: str) -> str:
+    """Розмітка формул → LaTeX: крапка/риска над символом, індекси, кирилиця в \\text."""
+    import re as _re
+    s = text
+    s = _re.sub('(.)\u0307', r'\\dot{\1}', s)
+    s = _re.sub('(.)\u0304', r'\\bar{\1}', s)
+    for a, b_ in (('Q̇', r'\dot{Q}'), ('ṁ', r'\dot{m}'), ('V̇', r'\dot{V}'), ('ȳ', r'\bar{y}')):
+        s = s.replace(a, b_)
+    s = s.replace('{(NTU', r'\{(NTU').replace('−1]}', r'−1]\}').replace('{(1+1,608d)', r'\{(1+1,608d)').replace('ln(d/d_{0})}', r'ln(d/d_{0})\}')
+    s = _re.sub('[А-Яа-яІіЇїЄєҐґ]+(?:/[а-яіїє]+)?', lambda m: r'\text{' + m.group(0) + '}', s)
+    s = s.replace('′', "'").replace(',', '{,}').replace('  ', r'\;\;').replace('→', r'\to ').replace('°', r'^{\circ}')
+    for f in ('exp', 'max', 'ln', 'lg'):
+        s = _re.sub(r'(?<![A-Za-z\\{,])' + f + r'(?![A-Za-z}])', r'\\' + f + ' ', s)
+    return s.replace('−', '-').replace('·', r'\cdot ').replace('≤', r'\le ').replace('≥', r'\ge ').replace('Σ', r'\sum ').replace('%', r'\%')
+
+
+def stage_text_to_markdown(text: str) -> str:
+    import re as _re
+    return _re.sub(r'\$([^$]+)\$', lambda m: '$' + stage_markup_to_latex(m.group(1)) + '$', text)
+
+
+# ---- Етапи 43 і 46: програма дослідів та підсумок -----------------------------------------
+STAGE43_PROGRAM = [
+    ('Сонячний колектор', 'G, T теплоносія на вході й виході, T повітря, витрата', 'η₀, a₁, a₂ (етап 25)'),
+    ('Тепловий акумулятор', 'T води на кількох висотах, T PCM, T повітря, теплота заряду й розряду', 'UA бака, UA вода–PCM, теплота плавлення (етапи 27–29)'),
+    ('Теплообмінник', 'T і витрати води та повітря на вході й виході, перепади тиску', 'UA та опір HX (етапи 30–31)'),
+    ('Рекуператор', 'T та RH обох потоків на вході й виході, перепади тиску', 'Ефективність рекуперації, опір (етапи 22, 31)'),
+    ('Зерновий шар і тракт', 'v, перепад тиску на лотку й на всьому тракті', 'Опір шару та мережі, потужність вентилятора (етап 31)'),
+    ('Кінетика сушіння', 'Маса зразка в часі за сталих T, RH, v, починаючи з 20 % w.b.', 'k, n моделі Page (етап 12)'),
+    ('ФЕМ та АКБ', 'G, T модуля, струм і напруга ФЕМ, АКБ і навантажень', 'γ, NOCT, ККД АКБ (етапи 32–34)'),
+    ('Огородження камери', 'T внутрішньої та зовнішньої поверхонь, T і RH повітря вночі', 'h, точка роси, конденсація (етапи 21, 36)'),
+]
+
+
+def stage46_summary(b, d, s, ex) -> pd.DataFrame:
+    """Підсумкова таблиця енергетичного та ексергетичного аналізів."""
+    e, m = s['energy'], max(1e-9, s['water_evaporated_kg'])
+    el = e['fan'] + e['pump_c'] + e['pump_h'] + e['ctrl']
+    rows = [
+        ('Режим', 'Швидкість повітря, м/с', d['v'], 2), ('Режим', 'Витрата повітря, м³/год', d['aero']['flow_m3_h'], 0), ('Режим', 'Температура сушіння, °C', d['tdry'], 0),
+        ('Режим', 'Тривалість сушіння, год', s['drying_hours'], 2), ('Режим', 'Кінцева вологість, % w.b.', s['final_moisture_wb_pct'], 2),
+        ('Режим', 'Різниця вологості шарів, % w.b.', s['moisture_spread_pct'], 2), ('Режим', 'Найвища температура зерна, °C', s['max_grain_temp_c'], 1),
+        ('Обладнання', 'Площа колектора, м²', d['area'], 0), ('Обладнання', 'Внутрішній об’єм бака, л', d['tank']['tank_internal_volume_m3'] * 1000, 0),
+        ('Обладнання', 'Вода в баку, л', d['vw'] * 1000, 0), ('Обладнання', 'PCM, кг', d['mpcm'], 0), ('Обладнання', 'UA теплообмінника, Вт/К', d['hx']['ua_w_k'], 0),
+        ('Обладнання', 'Вентилятор, Вт', d['aero']['fan_w'], 0), ('Обладнання', 'ФЕМ, Вт', d['pv_kwp'] * 1000, 0), ('Обладнання', 'АКБ, кВт·год', d['bat_kwh'], 2), ('Обладнання', 'ТЕН, Вт', d['ten_kw'] * 1000, 0),
+        ('Енергія', 'Теплота, передана сушильному агенту, кВт·год', e['hx'], 2), ('Енергія', 'Теплота рекуперації, кВт·год', e['rec'], 2), ('Енергія', 'Електроенергія, кВт·год', el, 2),
+        ('Енергія', 'Питомі витрати енергії SEC, кВт·год/кг води', (e['hx'] + el) / m, 2),
+        ('Енергія', 'ККД сушіння, %', 100 * m * (2501 - 2.326 * min(45.0, d['tdry'])) / 3600 / (e['hx'] + el), 1),
+        ('Енергія', 'Частка енергії із зовнішньої мережі, %', 0.0 if s['electric_unmet_kwh'] <= 1e-9 else float('nan'), 0),
+        ('Ексергія', 'Ексергія сонячного випромінювання, кВт·год', ex['solar_exergy_kwh'], 1), ('Ексергія', 'Деструкція і втрати, кВт·год', ex['destroyed_kwh'], 1),
+        ('Ексергія', 'Ексергетичний ККД сушіння, %', ex['drying_pct'], 1), ('Ексергія', 'Загальний ексергетичний ККД, %', ex['overall_pct'], 3)]
+    return pd.DataFrame([(g, n, f'{v:.{k}f}' if v == v else '—') for g, n, v, k in rows], columns=['Група', 'Показник', 'Значення'])
+
+
 st.set_page_config(
     page_title="Модель сонячної сушарки",
     page_icon="☀️",
@@ -8370,10 +9949,11 @@ st.set_page_config(
 
 st.title("Модель комплексної сонячної сушарки")
 st.caption(
-    "Етапи 1–29: вихідні дані, масовий баланс, режими, "
+    "Етапи 1–46: вихідні дані, масовий баланс, режими, "
     "погодні дані, психрометрія, геометрія, кінетика Page, "
     "рівноважна вологість, тепло- і масообмін сушильної камери, "
-    "сонячний колектор, нічна теплова потреба, підбір і перевірка акумулятора вода + PCM."
+    "сонячний колектор, нічна теплова потреба, підбір і перевірка акумулятора вода + PCM, "
+    "теплообмінник, електрична частина, автоматичне керування, показники, ексергія, оптимізація та валідація."
 )
 
 try:
@@ -8383,7 +9963,7 @@ except Exception as exc:
     st.error(str(exc))
     st.stop()
 
-tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector, tab_storage_load, tab_storage_material, tab_storage_sizing, tab_storage_verification = st.tabs(
+tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector, tab_storage_load, tab_storage_material, tab_storage_sizing, tab_storage_verification, tab_heat_exchanger, tab_electric, tab_coupled_system, tab_equipment, tab_indicators, tab_optimization, tab_validation, tab_final, tab_export = st.tabs(
     [
         "1. Продукт",
         "2. Тривалість і режими",
@@ -8409,6 +9989,15 @@ tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, t
         "22. PCM і конструкція",
         "23. Автопідбір акумулятора",
         "24. Динамічна перевірка",
+        "25. Теплообмінник і тракти",
+        "26. Електрична частина",
+        "27. Керування і спряжена модель",
+        "28. Обладнання",
+        "29. Показники й ексергія",
+        "30. Оптимізація",
+        "31. Експеримент і валідація",
+        "32. Підсумок",
+        "33. Експорт усіх результатів",
     ]
 )
 
@@ -15026,6 +16615,7 @@ with tab_solar_collector:
                     "a1_w_m2_k": None,
                     "a2_w_m2_k2": None,
                     "reference_inlet_temp_c": None,
+                    "fluid_rise_k": 10.0,
                     "source_note": "",
                 }
             ]
@@ -15102,6 +16692,17 @@ with tab_solar_collector:
                         help=(
                             "Розрахункова температура теплоносія на вході. "
                             "На етапі 29 її буде замінено на Ti(t), пов’язану з температурою бака."
+                        ),
+                    ),
+                    "fluid_rise_k": st.column_config.NumberColumn(
+                        "ΔTcol, К (припущення)",
+                        min_value=0.0,
+                        step=0.5,
+                        format="%.1f",
+                        help=(
+                            "Підігрів теплоносія в колекторі, To − Ti. "
+                            "10 К — сценарне припущення, а не паспортне значення; "
+                            "уточнити за витратою теплоносія."
                         ),
                     ),
                     "source_note": st.column_config.TextColumn(
@@ -15183,6 +16784,10 @@ with tab_solar_collector:
                 "reference_inlet_temp_c"
             )
 
+            fluid_rise25 = _num25(
+                "fluid_rise_k"
+            )
+
             geometry_ready25 = all(
                 value is not None
                 for value in [
@@ -15199,6 +16804,7 @@ with tab_solar_collector:
                     a1_25,
                     a2_25,
                     t_in_ref25,
+                    fluid_rise25,
                 ]
             )
 
@@ -15339,8 +16945,9 @@ with tab_solar_collector:
                     st.latex(
                         r"\eta_{\mathrm{th}}="
                         r"\eta_0"
-                        r"-a_1\frac{T_i-T_a}{G_{\mathrm{POA}}}"
-                        r"-a_2\frac{(T_i-T_a)^2}{G_{\mathrm{POA}}}"
+                        r"-a_1\frac{T_m-T_a}{G_{\mathrm{POA}}}"
+                        r"-a_2\frac{(T_m-T_a)^2}{G_{\mathrm{POA}}},"
+                        r"\quad T_m=T_i+\frac{\Delta T_{col}}{2}"
                     )
 
                     st.markdown(
@@ -15351,8 +16958,8 @@ with tab_solar_collector:
                         r"\dot q_u="
                         r"\max\left["
                         r"\eta_0G_{\mathrm{POA}}"
-                        r"-a_1(T_i-T_a)"
-                        r"-a_2(T_i-T_a)^2,"
+                        r"-a_1(T_m-T_a)"
+                        r"-a_2(T_m-T_a)^2,"
                         r"0\right]"
                     )
 
@@ -15361,7 +16968,9 @@ with tab_solar_collector:
                         "η₀ — ефективність за нульової різниці температур; "
                         "a₁ — лінійний коефіцієнт теплових втрат, Вт/(м²·К); "
                         "a₂ — квадратичний коефіцієнт, Вт/(м²·К²); "
+                        "Tm — середня температура теплоносія в колекторі, °C; "
                         "Ti — температура теплоносія на вході, °C; "
+                        "ΔTcol — підігрів теплоносія в колекторі, К (припущення); "
                         "Ta — температура зовнішнього повітря, °C; "
                         "GPOA — сумарна опроміненість у площині колектора, Вт/м². "
                         "Джерело: ISO 9806 / SRCC OG-100, спрощена квадратична характеристика."
@@ -15371,7 +16980,7 @@ with tab_solar_collector:
                         st.info(
                             "Профіль GPOA вже розраховано. "
                             "Для визначення корисної теплової потужності "
-                            "потрібно додатково заповнити η₀, a₁, a₂ та Ti,ref."
+                            "потрібно додатково заповнити η₀, a₁, a₂, Ti,ref та ΔTcol."
                         )
 
                     else:
@@ -15397,6 +17006,9 @@ with tab_solar_collector:
                                 ),
                                 collector_area_m2=(
                                     area25
+                                ),
+                                fluid_rise_k=float(
+                                    fluid_rise25
                                 ),
                             )
 
@@ -15427,6 +17039,7 @@ with tab_solar_collector:
                                 "reference_inlet_temp_c": (
                                     t_in_ref25
                                 ),
+                                "fluid_rise_k": fluid_rise25,
                             }
 
                             c1, c2, c3, c4 = st.columns(4)
@@ -15706,13 +17319,22 @@ with tab_storage_material:
        'insulation_conductivity_w_m_k':0.037,'insulation_thickness_m':0.05,
        'tank_aspect_h_d':1.5,'water_h_w_m2_k':100.0,'outside_h_w_m2_k':8.0,
        'tank_freeboard_fraction':0.10,'extra_piping_ua_w_k':0.0,
-       'drying_air_c':40.0,'hx_min_approach_k':5.0,'tank_max_c':75.0,
+       'hx_min_approach_k':5.0,'hx_design_approach_k':10.0,'tank_max_c':75.0,
        'collector_loop_eff':0.90,'collector_inlet_offset_k':2.0,
        'collector_on_w_m2':40.0,'water_volume_min_m3':0.04,
        'tank_volume_limit_m3':8.0,'acceptable_unmet_fraction':0.001,
        'pcm_reference':'Умовний PCM (тільки сценарій, не паспорт)',
     }
-    old27=dict(default27);old27.update(st.session_state.get('stage27_design_cfg',{}))
+    # T сушіння — лише з даних продукту, як у п.13 та п.17 (без повторного введення).
+    t_dry=float(product['target_drying_temp_c'])
+    saved_cfg27=st.session_state.get('stage27_design_cfg')
+    if saved_cfg27 is not None and float(saved_cfg27['drying_air_c'])!=t_dry:
+        for k in ('stage27_design_cfg','stage28_sizing_table','stage28_sizing_summary',
+                  'stage28_recommended_profile','stage29_verified_profile','stage29_verified_summary'):
+            st.session_state.pop(k,None)
+        st.warning('Змінено T сушіння продукту. Результати п.27–29 скинуто: '
+                   'перевір і збережи п.27 знову.')
+    old27=dict(default27);old27.update(saved_cfg27 or {})
     with st.form('stage27_material_form'):
         st.markdown('**А. Властивості води та PCM**')
         x,y,z=st.columns(3)
@@ -15737,9 +17359,13 @@ with tab_storage_material:
         st.markdown('**Б. Конструкція бака та теплові межі**')
         x,y,z=st.columns(3)
         with x:
-            t_dry=st.number_input('Цільова T сушіння, °C',value=float(old27['drying_air_c']),step=1.0)
+            st.markdown(f'T сушіння з даних продукту: **{t_dry:.1f} °C**')
             hx_approach=st.number_input('Мінімальний температурний напір HX, К',min_value=.1,
                 value=float(old27['hx_min_approach_k']),step=1.0)
+            hx_design=st.number_input('Розрахунковий напір HX, К (припущення)',min_value=.1,
+                value=float(old27['hx_design_approach_k']),step=1.0,
+                help='Напір «вода − повітря», за якого HX передає пікову потужність: '
+                     'UA = Qпік/ΔT. За меншого напору потужність HX обмежена.')
             tmax=st.number_input('Верхня проєктна T бака, °C',value=float(old27['tank_max_c']))
             minwater=st.number_input('Мін. технологічний об’єм води, м³',min_value=.001,
                 value=float(old27['water_volume_min_m3']),format='%.3f')
@@ -15781,7 +17407,7 @@ with tab_storage_material:
         insulation_thickness_m=ins_thick,tank_aspect_h_d=aspect,
         water_h_w_m2_k=h_inside,outside_h_w_m2_k=h_out,
         tank_freeboard_fraction=freeboard/100.0,extra_piping_ua_w_k=pipe_ua,
-        drying_air_c=t_dry,hx_min_approach_k=hx_approach,tank_max_c=tmax,
+        drying_air_c=t_dry,hx_min_approach_k=hx_approach,hx_design_approach_k=hx_design,tank_max_c=tmax,
         collector_loop_eff=eta_loop,collector_inlet_offset_k=inlet_offset,
         collector_on_w_m2=q_on,water_volume_min_m3=minwater,
         tank_volume_limit_m3=maxvol,pcm_reference=pcm_ref)
@@ -15802,7 +17428,7 @@ with tab_storage_material:
         c=st.session_state['stage27_design_cfg']
         ewm,epm=stage27_energy_per_unit_design(c)
         c1,c2,c3=st.columns(3)
-        c1.metric('T припинення віддачі',f"{c['drying_air_c']+c['hx_min_approach_k']:.1f} °C")
+        c1.metric('T припинення віддачі (сушіння)',f"{c['drying_air_c']+c['hx_min_approach_k']:.1f} °C")
         c2.metric('Корисна енергоємність води',f'{ewm:.2f} кВт·год/м³')
         c3.metric('Корисна енергоємність PCM',f'{epm*1000:.2f} кВт·год/т')
         st.info('Теплофізичні властивості PCM за замовчуванням — **непаспортні сценарні**. '
@@ -15882,8 +17508,8 @@ with tab_storage_sizing:
                     'Це може означати недостатнє передзаряджання, малу площу колектора, '
                     'обмежений об’єм бака або нестачу початкового теплозапасу.')
             st.caption('0 % PCM — лише контрольне порівняння, не рекомендована конструкція за патентом.')
-            st.caption('Розрахункове UA теплообмінника взято як нижню оцінку з пікової потреби '
-                'та мінімального температурного напору. Остаточний проєкт HX виконується на наступному етапі.')
+            st.caption('UA теплообмінника = пікова потреба / розрахунковий напір HX (припущення п.27). '
+                'Остаточний проєкт HX виконується на наступному етапі.')
             st.download_button('CSV: варіанти бака п.28',
                 data=dataframe_to_csv_bytes(st.session_state['stage28_sizing_table']),
                 file_name='stage28_tank_autosizing.csv',mime='text/csv')
@@ -15899,6 +17525,10 @@ with tab_storage_verification:
     st.latex(r'\mathrm{SOC}=\mathrm{clip}\left('\
              r'\frac{U(T_w,T_{pcm})-U(T_{cut},T_{cut})}'
              r'{U(T_{max},T_{max})-U(T_{cut},T_{cut})},0,1\right)')
+    st.latex(r'\dot Q_{HX}\le UA_{HX}(T_w-T_{air}),\quad T_w>T_{air}+\Delta T_{HX,min},\quad '
+             r'UA_{HX}=\frac{\dot Q_{max}}{\Delta T_{HX,des}}')
+    st.caption('Tair — T сушіння вдень або нічна уставка камери з п.26 вночі. '
+               'SOC відлічується від денної Tcut, тому вночі віддача можлива й за SOC = 0 %.')
     if 'stage28_sizing_summary' not in st.session_state:
         st.info('Спочатку виконай підбір п.28.')
     elif not st.session_state['stage28_sizing_summary']['found']:
@@ -15943,7 +17573,8 @@ with tab_storage_verification:
                 'stage29_to_dryer_kw':'Бак → сушарка, кВт',
                 'stage29_deficit_kw':'Дефіцит, кВт'}))
             st.caption(f"Енергетична нев’язка всього горизонту: "
-                f"{s29['energy_balance_residual_kwh']:.8f} кВт·год.")
+                f"{s29['energy_balance_residual_kwh']:.8f} кВт·год. "
+                f"Потужність обмежував теплообмінник: {s29['hx_limited_hours']:.1f} год.")
             if s29['pcm_lumped_validity_warning']:
                 st.warning(f"Bi PCM ≈ {s29['pcm_biot']:.2f} > 0,1. "
                     'Ізотермічний PCM-вузол не має підстав вважатися просторово однорідним. '
@@ -15955,3 +17586,363 @@ with tab_storage_verification:
             st.download_button('CSV: динамічний профіль п.29',
                 data=dataframe_to_csv_bytes(p29),file_name='stage29_storage_verification.csv',
                 mime='text/csv')
+
+# =====================================================================
+# 25–33. ЕТАПИ 30–46 ТА ЕКСПОРТ
+# =====================================================================
+STAGE30_RESULT_KEYS = ('stage30_fingerprint', 'stage30_base', 'stage39_design', 'stage38_profile', 'stage38_summary', 'stage36_night_table', 'stage39_equipment',
+    'stage39_checks', 'stage39_reserve', 'stage40_table', 'stage40_patent', 'stage41_table', 'stage41_overall', 'stage42_table', 'stage42_best', 'stage42_sensitivity',
+    'stage42_mc_samples', 'stage42_mc_summary', 'stage45_verification', 'stage45_step', 'stage45_cross', 'stage46_summary_table')
+
+
+def stage30_formulas_ui(stage: int) -> None:
+    if STAGE_FORMULAS[stage]:
+        with st.expander(f'Формули етапу {stage}'):
+            for num, title, formula, notes in STAGE_FORMULAS[stage]:
+                st.markdown(f'**Формула {num} — {title}**')
+                st.latex(stage_markup_to_latex(formula))
+                st.caption(('Позначення: ' if notes.startswith('$') else '') + stage_text_to_markdown(notes))
+
+
+def stage30_params_ui(stages: tuple) -> None:
+    keys = [k for k, v in STAGE30_PARAMS.items() if v[0] in stages]
+    with st.expander('Вихідні припущення: ' + ', '.join(f'етап {s}' for s in stages) + ' (можна змінити)'):
+        cols = st.columns(3)
+        for i, k in enumerate(keys):
+            _, name, value, lo, hi, step, note = STAGE30_PARAMS[k]
+            cols[i % 3].number_input(name, min_value=float(lo), max_value=float(hi), value=float(value), step=float(step), key='p30_' + k, help=note)
+
+
+def stage30_csv(label: str, frame: pd.DataFrame, name: str) -> None:
+    st.download_button(label, data=dataframe_to_csv_bytes(frame), file_name=name, mime='text/csv', key='dl_' + name)
+
+
+def stage30_pair(label: str, options: list, index: int, key: str, help_text: str = ''):
+    return st.radio(label, options, index=index, key=key, horizontal=True, help=help_text or None)
+
+
+with tab_heat_exchanger:
+    st.subheader('Етапи 30–31. Теплообмінник, повітряний і водяні тракти')
+    st.caption('Етапи 30–41 рахуються автоматично за вихідними даними етапів 1–27. Значення з позначкою «Припущення» треба замінити паспортними.')
+    prev30 = st.session_state.get('stage30_options', {})
+    c1, c2 = st.columns(2)
+    with c1:
+        mode30 = st.radio('Швидкість повітря та площа колектора', ['Підібрати автоматично (етап 42)', 'Взяти з етапів 14 і 25'], key='s30_mode')
+    with c2:
+        share30_default = 40.0
+        rep28 = st.session_state.get('stage28_sizing_summary')
+        if rep28 and rep28.get('found'):
+            share30_default = float(rep28['recommended_pcm_energy_share_pct'])
+        share30 = st.number_input('Частка енергоємності бака, яку дає PCM, %', min_value=0.0, max_value=90.0, value=share30_default, step=5.0, key='s30_share',
+                                  help='Початкове значення — рекомендація етапу 28.')
+    params30 = {k: float(st.session_state.get('p30_' + k, v[2])) for k, v in STAGE30_PARAMS.items()}
+    night30 = st.session_state.get('s36_night', 'Провітрювання')
+    night_dry30 = bool(st.session_state.get('s36_night_dry', False))
+    opt30 = dict(v=st.session_state.get('s42_v', [0.15, 0.20, 0.25, 0.30, 0.40, 0.50]), t=st.session_state.get('s42_t', [float(product['target_drying_temp_c'])]),
+                 a=st.session_state.get('s42_a', [4, 6, 8, 10, 12, 15]), spread=float(st.session_state.get('s42_spread', 2.0)),
+                 w={k: float(st.session_state.get('s42_w_' + k, d)) for k, d in (('sec', 0.35), ('hours', 0.15), ('area', 0.25), ('tank_l', 0.25))})
+    base30 = None
+    if 'latitude' not in st.session_state and 'latitude' in globals():
+        st.session_state['latitude'], st.session_state['longitude'] = float(latitude), float(longitude)
+    try:
+        base30 = stage30_collect_base(st.session_state, product, float(initial_mass_kg), int(model_step_minutes), params30)
+    except (ValueError, KeyError) as exc30:
+        for k in STAGE30_RESULT_KEYS:
+            st.session_state.pop(k, None)
+        st.info(str(exc30) if isinstance(exc30, ValueError) else f'Немає даних попередніх етапів: {exc30}')
+    if base30 is not None:
+        import hashlib
+        finger30 = hashlib.sha256(repr((sorted((k, repr(v)) for k, v in base30.items()), mode30, share30, night30, night_dry30, opt30)).encode()).hexdigest()
+        if st.session_state.get('stage30_fingerprint') != finger30:
+            for k in STAGE30_RESULT_KEYS:
+                st.session_state.pop(k, None)
+            try:
+                with st.spinner('Розрахунок етапів 30–46…'):
+                    best30 = None
+                    if mode30.startswith('Підібрати'):
+                        table42, best30 = stage42_optimize(base30, share30 / 100, opt30['v'], opt30['t'], opt30['a'], opt30['w'], opt30['spread'], night=night30)
+                        st.session_state['stage42_table'] = table42
+                        if best30 is None:
+                            raise ValueError('Жоден варіант не задовольняє обмеження етапу 42. Додай більшу площу колектора, зменш вимогу до розрахункової погоди '
+                                             '(етап 39) або збільш допустиму нерівномірність вологості.')
+                        st.session_state['stage42_best'] = best30
+                        point30 = dict(v=best30['v'], tdry=best30['tdry'], area=best30['area'])
+                    else:
+                        point30 = {}
+                    sized30 = stage39_size_tank(base30, share30 / 100, night=night30, allow_night_drying=night_dry30, **point30)
+                    if sized30 is None:
+                        raise ValueError(f"За розрахункової погоди ({100 * params30['design_sun']:.0f} % випромінювання) бак не прогрівається для швидкості "
+                                         f"{point30.get('v', base30['v']):.2f} м/с. Обери автоматичний підбір, меншу швидкість або більшу площу колектора.")
+                    design30 = stage39_complete_design(base30, sized30[0], night=night30, allow_night_drying=night_dry30)
+                    prof38, sum38 = simulate_dryer_stage38(base30, design30, night=night30, allow_night_drying=night_dry30, exergy=True)
+                    rows36 = []
+                    for mode36 in ('Без дії', 'Провітрювання', 'Підігрів'):
+                        s36 = simulate_dryer_stage38(base30, design30, night=mode36, allow_night_drying=night_dry30)[1]
+                        rows36.append({'Режим без сушіння': mode36, 'Найменший запас до точки роси, К': s36['min_dew_margin_k'], 'Конденсат, г': 1000 * s36['condensate_kg'],
+                                       'Винесено провітрюванням, г': 1000 * s36['night_vent_water_kg'], 'Кінцева вологість, % w.b.': s36['final_moisture_wb_pct'],
+                                       'Теплота підігріву, кВт·год': s36['energy']['night_hx']})
+                    res39, enough39 = stage39_reserve_check(base30, design30, night30, night_dry30)
+                    ver45, step45 = stage45_verification(base30, design30, night30)
+                    st.session_state.update({
+                        'stage39_design': design30, 'stage38_profile': prof38, 'stage38_summary': sum38, 'stage36_night_table': pd.DataFrame(rows36),
+                        'stage39_equipment': stage39_equipment_table(base30, design30), 'stage39_checks': stage39_checks(base30, design30, sum38),
+                        'stage39_reserve': res39, 'stage39_reserve_pv': {'pv_kw': enough39}, 'stage40_table': stage40_indicators(base30, design30, sum38),
+                        'stage40_patent': stage40_patent_balance(sum38), 'stage41_table': stage41_exergy_table(sum38), 'stage41_overall': stage41_overall(sum38),
+                        'stage42_sensitivity': stage42_sensitivity(base30, design30, night30), 'stage45_verification': ver45, 'stage45_step': step45})
+                    st.session_state['stage46_summary_table'] = stage46_summary(base30, design30, sum38, st.session_state['stage41_overall'])
+                    st.session_state['stage30_fingerprint'] = finger30
+            except ValueError as exc30:
+                st.error(str(exc30))
+                for k in ('stage39_design', 'stage38_profile', 'stage38_summary'):
+                    st.session_state.pop(k, None)
+    ready30 = base30 is not None and 'stage38_summary' in st.session_state
+    if ready30:
+        d30, s38, p38 = st.session_state['stage39_design'], st.session_state['stage38_summary'], st.session_state['stage38_profile']
+        if mode30.startswith('Підібрати') and (abs(d30['v'] - base30['v']) > 1e-6 or abs(d30['area'] - float(base30['col']['gross_area_m2'])) > 1e-6):
+            st.warning(f"Етапи 30–46 пораховано для підібраних v = {d30['v']:.2f} м/с, T = {d30['tdry']:.0f} °C, A = {d30['area']:.0f} м². "
+                       f"На етапах 14–29 зараз v = {base30['v']:.2f} м/с, T = {base30['tdry']:.0f} °C, A = {float(base30['col']['gross_area_m2']):.0f} м². "
+                       'Щоб узгодити їх, задай ті самі значення у вкладках 9 і 20.')
+        hx, ae = d30['hx'], d30['aero']
+        st.markdown('#### Етап 30. ' + STAGE_TITLES[30])
+        c = st.columns(4)
+        c[0].metric('Розрахункова потужність HX', f"{hx['q_design_kw']:.2f} кВт")
+        c[1].metric('UA', f"{hx['ua_w_k']:.0f} Вт/К")
+        c[2].metric('Площа ребристої поверхні', f"{hx['area_m2']:.1f} м²")
+        c[3].metric('Витрата води', f"{d30['hyd_hx']['flow_l_h']:.0f} л/год")
+        st.dataframe(pd.DataFrame([('Повітря на вході / виході, °C', f"{hx['t_air_in_c']:.1f} / {hx['t_air_out_c']:.1f}"), ('Вода на вході / виході, °C', f"{hx['t_water_in_c']:.1f} / {hx['t_water_out_c']:.1f}"),
+            ('Ефективність ε', f"{hx['eps_design']:.3f}"), ('NTU', f"{hx['ntu']:.2f}"), ('ΔT логарифмічний, К', f"{hx['lmtd_k']:.1f}"),
+            ('Поправка F на перехресну течію', f"{hx['lmtd_f']:.3f}")], columns=['Параметр', 'Значення']), hide_index=True)
+    stage30_formulas_ui(30)
+    stage30_params_ui((30,))
+    if ready30:
+        st.markdown('#### Етап 31. ' + STAGE_TITLES[31])
+        c = st.columns(4)
+        c[0].metric('Витрата повітря', f"{ae['flow_m3_h']:.0f} м³/год")
+        c[1].metric('Опір тракту', f"{ae['dp_total_pa']:.0f} Па")
+        c[2].metric('Вентилятор', f"{ae['fan_w']:.0f} Вт")
+        c[3].metric('Насоси: колектор / HX', f"{d30['hyd_col']['pump_w']:.0f} / {d30['hyd_hx']['pump_w']:.0f} Вт")
+        st.dataframe(pd.DataFrame([{'Ділянка': k, 'Втрата тиску, Па': v, 'Частка, %': 100 * v / ae['dp_total_pa']} for k, v in ae['dp_parts_pa'].items()]).round(1), hide_index=True)
+        st.dataframe(pd.DataFrame([{'Контур': n, 'Витрата, л/год': h['flow_l_h'], 'Труба, мм': h['pipe_d_mm'], 'Швидкість, м/с': h['velocity_m_s'], 'Опір, кПа': h['dp_kpa'], 'Напір, м': h['head_m'],
+            'Насос, Вт': h['pump_w']} for n, h in (('Колектор — бак', d30['hyd_col']), ('Бак — HX', d30['hyd_hx']))]).round(2), hide_index=True)
+        st.caption(f"Дійсна товщина шару за насипною густиною: {1000 * ae['layer_real_m']:.1f} мм. Контроль за Ergun: {ae['bed_ergun_pa_m']:.0f} Па/м проти {ae['bed_grad_pa_m']:.0f} Па/м за ASABE D272.3.")
+        if not ae['bed_in_range']:
+            st.warning('Швидкість вища за 0,203 м/с: опір шару є екстраполяцією даних ASABE D272.3.')
+    stage30_formulas_ui(31)
+    stage30_params_ui((31,))
+
+with tab_electric:
+    st.subheader('Етапи 32–34. Фотоелектричні модулі, навантаження та АКБ')
+    if not ready30:
+        st.info('Спершу має бути виконано розрахунок у вкладці 25.')
+    else:
+        el = d30['electric']
+        c = st.columns(4)
+        c[0].metric('ФЕМ', f"{1000 * d30['pv_kwp']:.0f} Вт")
+        c[1].metric('АКБ', f"{d30['bat_kwh']:.1f} кВт·год")
+        c[2].metric('Спожито за весь ряд', f"{s38['energy']['load']:.2f} кВт·год")
+        c[3].metric('Найменший SOC АКБ', f"{s38['min_battery_soc_pct']:.0f} %")
+        if not el['found']:
+            st.error('У перевірених межах не знайдено ФЕМ та АКБ, які повністю покривають навантаження.')
+        if s38['electric_unmet_kwh'] > 1e-6:
+            st.warning(f"Непокрита електрична потреба: {s38['electric_unmet_kwh']:.3f} кВт·год.")
+        st.markdown('**Графік 32.1 — вироблення ФЕМ і навантаження, кВт**')
+        st.line_chart(p38[['pv_kw', 'electric_load_kw', 'pv_curtailed_kw']].rename(columns={'pv_kw': 'ФЕМ', 'electric_load_kw': 'Навантаження', 'pv_curtailed_kw': 'Невикористано'}))
+        st.markdown('**Графік 34.1 — SOC акумуляторної батареї, %**')
+        st.line_chart(p38[['battery_soc_pct']].rename(columns={'battery_soc_pct': 'SOC АКБ'}))
+        e = s38['energy']
+        st.dataframe(pd.DataFrame([('Вентилятор', d30['aero']['fan_w'], e['fan']), ('Насос колекторного контуру', d30['hyd_col']['pump_w'], e['pump_c']),
+            ('Насос контуру HX', d30['hyd_hx']['pump_w'], e['pump_h']), ('Контролер, датчики, клапани', params30['p_ctrl'], e['ctrl']), ('ТЕН', 1000 * d30['ten_kw'], e['ten'])],
+            columns=['Споживач', 'Потужність, Вт', 'Енергія, кВт·год']).round(3), hide_index=True)
+        st.caption(f"ФЕМ та АКБ підібрано за розрахункової погоди ({100 * params30['design_sun']:.0f} % випромінювання); графіки побудовано за фактичною. ТЕН у підбір ФЕМ не входить — див. етап 39.")
+    for n30 in (32, 33, 34):
+        stage30_formulas_ui(n30)
+    stage30_params_ui((32, 33, 34))
+
+with tab_coupled_system:
+    st.subheader('Етапи 35–38. Автоматичне керування та спряжена модель')
+    c1, c2 = st.columns(2)
+    c1.selectbox('Дія, коли сушіння не триває', ['Без дії', 'Провітрювання', 'Підігрів'], index=1, key='s36_night', help='Вмикається, лише коли запас до точки роси менший за заданий у продукті.')
+    c2.checkbox('Дозволити сушіння вночі за рахунок бака', value=False, key='s36_night_dry')
+    if not ready30:
+        st.info('Спершу має бути виконано розрахунок у вкладці 25.')
+    else:
+        c = st.columns(4)
+        c[0].metric('Партію висушено', 'так' if s38['finished'] else 'НІ')
+        c[1].metric('Тривалість сушіння', f"{s38['drying_hours']:.2f} год")
+        c[2].metric('Очікування нагріву', f"{s38['waiting_hours']:.2f} год")
+        c[3].metric('Кінцева вологість', f"{s38['final_moisture_wb_pct']:.2f} % w.b.")
+        st.markdown('#### Етап 35. Що вирішила програма')
+        st.dataframe(p38.groupby(['phase', 'storage_mode'], sort=False).size().mul(base30['step_min'] / 60).rename('Годин').reset_index().rename(columns={'phase': 'Період', 'storage_mode': 'Режим бака'}), hide_index=True)
+        st.markdown('**Графік 35.1 — теплові потоки, кВт**')
+        st.line_chart(p38[['collector_to_tank_kw', 'tank_to_air_kw', 'heater_kw', 'recuperated_kw']].rename(columns={'collector_to_tank_kw': 'Колектор → бак', 'tank_to_air_kw': 'Бак → повітря', 'heater_kw': 'ТЕН', 'recuperated_kw': 'Рекуператор'}))
+        st.markdown('**Узгодження теплових потоків за заявкою, кВт·год (усі kᵢ = 1)**')
+        st.dataframe(st.session_state['stage40_patent'].round(3), hide_index=True)
+        st.caption('Ліва й права частини збігаються, бо це баланс енергії. «Невикористаний резерв колектора» показує, на скільки ліва частина могла бути більшою, тобто запас нерівності.')
+        st.markdown('#### Етап 36. Камера, коли сушіння не триває')
+        st.dataframe(st.session_state['stage36_night_table'].round(2), hide_index=True)
+        st.line_chart(p38.loc[p38['phase'] == 'Робочий цикл', ['dew_margin_k']].rename(columns={'dew_margin_k': 'Запас до точки роси на стінці, К'}))
+        st.markdown('#### Етапи 37–38. Продукт, повітря, бак')
+        w38 = p38[p38['phase'] == 'Робочий цикл']
+        st.markdown('**Графік 37.1 — вологість зерна, % w.b.**')
+        st.line_chart(w38[['moisture_first_wb_pct', 'moisture_wb_pct', 'moisture_last_wb_pct']].rename(columns={'moisture_first_wb_pct': 'Перший шар', 'moisture_wb_pct': 'Середня', 'moisture_last_wb_pct': 'Останній шар'}))
+        st.markdown('**Графік 37.2 — температури під час сушіння, °C**')
+        st.line_chart(w38.loc[w38['fan_on'], ['air_in_c', 'air_out_c', 'grain_temp_c']].rename(columns={'air_in_c': 'Повітря перед продуктом', 'air_out_c': 'Повітря після продукту', 'grain_temp_c': 'Зерно'}))
+        st.markdown('**Графік 38.1 — бак, °C**')
+        st.line_chart(p38[['water_temp_c', 'pcm_temp_c']].rename(columns={'water_temp_c': 'Вода', 'pcm_temp_c': 'PCM'}))
+        st.dataframe(pd.DataFrame([('Бак', s38['residual_tank_kwh'], 'кВт·год'), ('Камера: повітря й зерно', s38['residual_chamber_kwh'], 'кВт·год'), ('Огородження', s38['residual_wall_kwh'], 'кВт·год'),
+            ('Шина постійного струму', s38['residual_electric_kwh'], 'кВт·год'), ('Вода', s38['residual_water_kg'], 'кг')], columns=['Баланс', 'Нев’язка', 'Одиниця']).style.format({'Нев’язка': '{:.2e}'}), hide_index=True)
+        if s38['page_extrapolation_pct'] > 0:
+            st.caption(f"RH повітря поза областю Page (20–60 %) протягом {s38['page_extrapolation_pct']:.0f} % часу сушіння.")
+        stage30_csv('CSV: часовий ряд етапів 30–38', p38, 'stage38_coupled_profile.csv')
+    for n30 in (35, 36, 37, 38):
+        stage30_formulas_ui(n30)
+    stage30_params_ui((35, 36))
+
+with tab_equipment:
+    st.subheader('Етап 39. ' + STAGE_TITLES[39])
+    if not ready30:
+        st.info('Спершу має бути виконано розрахунок у вкладці 25.')
+    else:
+        st.dataframe(st.session_state['stage39_equipment'], hide_index=True)
+        st.markdown('**Перевірка здійсненності**')
+        st.dataframe(st.session_state['stage39_checks'], hide_index=True)
+        st.markdown('**Резерв за похмурої погоди**')
+        st.dataframe(st.session_state['stage39_reserve'].round(2), hide_index=True)
+        if st.session_state['stage39_reserve_pv']['pv_kw'] is None:
+            st.warning('Навіть за ФЕМ 20 кВт ТЕН не забезпечує партію в похмурому сценарії.')
+        st.caption('ТЕН живиться лише від ФЕМ та АКБ. Останній рядок показує, яка потужність ФЕМ потрібна, щоб висушити партію без пауз за похмурої погоди.')
+        stage30_csv('CSV: перелік обладнання', st.session_state['stage39_equipment'], 'stage39_equipment.csv')
+    stage30_formulas_ui(39)
+    stage30_params_ui((39,))
+
+with tab_indicators:
+    st.subheader('Етапи 40–41. Енергетичні показники та ексергія')
+    if not ready30:
+        st.info('Спершу має бути виконано розрахунок у вкладці 25.')
+    else:
+        st.markdown('#### Етап 40. ' + STAGE_TITLES[40])
+        st.dataframe(st.session_state['stage40_table'].round(3), hide_index=True)
+        st.caption('Показники з приміткою «за весь ряд» охоплюють і попередній заряд: колектор працює довше, ніж триває сушіння однієї партії.')
+        st.markdown('#### Етап 41. ' + STAGE_TITLES[41])
+        ov = st.session_state['stage41_overall']
+        c = st.columns(3)
+        c[0].metric('Ексергія сонячного випромінювання', f"{ov['solar_exergy_kwh']:.1f} кВт·год")
+        c[1].metric('Ексергетичний ККД сушіння', f"{ov['drying_pct']:.1f} %")
+        c[2].metric('Загальний ексергетичний ККД', f"{ov['overall_pct']:.3f} %")
+        st.dataframe(st.session_state['stage41_table'].round(3), hide_index=True)
+        st.bar_chart(st.session_state['stage41_table'].set_index('Елемент')[['Деструкція і втрати']], horizontal=True)
+        st.caption(f"Нев’язка ексергетичного балансу установки: {ov['residual_kwh']:.1e} кВт·год.")
+    stage30_formulas_ui(40)
+    stage30_formulas_ui(41)
+
+with tab_optimization:
+    st.subheader('Етап 42. ' + STAGE_TITLES[42])
+    c = st.columns(3)
+    c[0].multiselect('Швидкість повітря, м/с', [0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.50, 0.60, 0.80, 1.00], default=[0.15, 0.20, 0.25, 0.30, 0.40, 0.50], key='s42_v')
+    t_opts = sorted({float(product['target_drying_temp_c']), *[float(x) for x in range(int(product['working_temp_min_c']), int(product['working_temp_max_c']) + 1, 5)]})
+    c[1].multiselect('Температура сушіння, °C', t_opts, default=[float(product['target_drying_temp_c'])], key='s42_t')
+    c[2].multiselect('Площа колектора, м²', [2, 4, 6, 8, 10, 12, 15, 20], default=[4, 6, 8, 10, 12, 15], key='s42_a')
+    c = st.columns(5)
+    for i, (k, name, v0) in enumerate((('sec', 'Вага SEC', .35), ('hours', 'Вага тривалості', .15), ('area', 'Вага площі колектора', .25), ('tank_l', 'Вага об’єму бака', .25))):
+        c[i].number_input(name, min_value=0.0, max_value=1.0, value=v0, step=0.05, key='s42_w_' + k, help='Припущення: ваги обирає дослідник.')
+    c[4].number_input('Допустима різниця вологості шарів, % w.b.', min_value=0.1, max_value=10.0, value=2.0, step=0.1, key='s42_spread', help='Припущення.')
+    if 'stage42_table' in st.session_state:
+        t42 = st.session_state['stage42_table']
+        cols42 = {'v': 'v, м/с', 'tdry': 'T, °C', 'area': 'A колектора, м²', 'feasible': 'Теплоти досить', 'tank_l': 'Бак, л', 'mpcm': 'PCM, кг', 'hours': 'Сушіння, год', 'sec': 'SEC, кВт·год/кг',
+                  'spread': 'Різниця шарів, % w.b.', 'fan_w': 'Вентилятор, Вт', 'uniform': 'Обмеження виконано', 'pareto': 'Парето', 'score': 'F'}
+        show42 = t42.sort_values('score') if 'score' in t42 else t42
+        st.dataframe(show42[[k for k in cols42 if k in show42]].rename(columns=cols42).round(3), hide_index=True)
+        if 'stage42_best' in st.session_state:
+            b42 = st.session_state['stage42_best']
+            st.success(f"Найкращий варіант: v = {b42['v']:.2f} м/с, T = {b42['tdry']:.0f} °C, A = {b42['area']:.0f} м², бак {b42['tank_l']:.0f} л.")
+        stage30_csv('CSV: варіанти оптимізації', t42, 'stage42_optimization.csv')
+    if ready30:
+        st.markdown('**Чутливість: те саме обладнання, один параметр змінено**')
+        st.dataframe(st.session_state['stage42_sensitivity'].round(3), hide_index=True)
+        n42 = st.number_input('Кількість розрахунків методом Монте-Карло', min_value=30, max_value=1000, value=200, step=10, key='s42_n')
+        if st.button('Розрахувати невизначеність', key='s42_run'):
+            bar42 = st.progress(0.0)
+            smp42, sum42 = stage42_monte_carlo(base30, d30, int(n42), night=night30, progress=bar42.progress)
+            bar42.empty()
+            st.session_state['stage42_mc_samples'], st.session_state['stage42_mc_summary'] = smp42, sum42
+        if 'stage42_mc_summary' in st.session_state:
+            st.dataframe(st.session_state['stage42_mc_summary'].round(3), hide_index=True)
+        st.caption('Межі невизначеності прийнято як одне стандартне відхилення; вони є припущеннями до появи паспортів і дослідів.')
+    stage30_formulas_ui(42)
+
+with tab_validation:
+    st.subheader('Етапи 43–45. Експеримент, верифікація та валідація')
+    st.info('Дослідні дані вносить користувач. Програма їх не створює: доки файли не завантажено, валідація не виконана.')
+    st.markdown('#### Етап 43. ' + STAGE_TITLES[43])
+    st.dataframe(pd.DataFrame(STAGE43_PROGRAM, columns=['Компонент', 'Що вимірювати', 'Що уточнюється в моделі']), hide_index=True)
+    c1, c2 = st.columns(2)
+    fits43 = []
+    for col43, name43, cols43, fit43 in ((c1, 'Колектор', ['G', 'Tm', 'Ta', 'q'], stage43_fit_collector), (c2, 'Кінетика Page', ['t_min', 'MR'], stage43_fit_page)):
+        col43.download_button(f'Шаблон CSV: {name43}', data=(','.join(cols43) + '\n').encode('utf-8-sig'), file_name=f"stage43_{'collector' if 'G' in cols43 else 'page'}_template.csv", mime='text/csv', key='tpl43_' + name43)
+        up43 = col43.file_uploader(f'Дані досліду: {name43}', type='csv', key='up43_' + name43)
+        if up43 is not None:
+            try:
+                res43 = fit43(pd.read_csv(up43))
+                fits43 += [{'Дослід': name43, 'Величина': k, 'Значення': v} for k, v in res43.items()]
+            except (ValueError, KeyError) as exc43:
+                col43.error(f'Файл не підходить: {exc43}')
+    if fits43:
+        st.session_state['stage43_fits'] = pd.DataFrame(fits43)
+        st.dataframe(st.session_state['stage43_fits'], hide_index=True)
+        st.caption('Отримані коефіцієнти колектора внеси на етапі 25; k і n порівняй з моделлю Page етапу 12.')
+    else:
+        st.session_state.pop('stage43_fits', None)
+    stage30_formulas_ui(43)
+    st.markdown('#### Етап 44. ' + STAGE_TITLES[44])
+    st.markdown('Шаблон містить моменти часу моделі; незаповнені стовпці пропускаються. Час — місцевий.')
+    if ready30:
+        st.download_button('Шаблон CSV інтегрального досліду', data=stage44_template(p38).to_csv(index=False).encode('utf-8-sig'), file_name='stage44_experiment_template.csv', mime='text/csv', key='tpl44')
+        up44 = st.file_uploader('Дані інтегрального досліду', type='csv', key='up44')
+        st.markdown('#### Етап 45. ' + STAGE_TITLES[45])
+        if up44 is None:
+            for k in ('stage45_metrics', 'stage45_joined'):
+                st.session_state.pop(k, None)
+            st.warning('Валідацію не виконано: дослідних даних немає.')
+        else:
+            try:
+                met45, join45 = stage45_compare(p38, pd.read_csv(up44))
+                st.session_state['stage45_metrics'], st.session_state['stage45_joined'] = met45, join45
+                st.dataframe(met45.round(3), hide_index=True)
+                for name45 in met45['Величина']:
+                    st.markdown(f'**{name45}**')
+                    st.line_chart(join45[[name45 + ' — дослід', name45 + ' — модель']])
+            except (ValueError, KeyError) as exc45:
+                st.error(f'Файл не підходить: {exc45}')
+        st.markdown('**Верифікація: вплив кроку інтегрування**')
+        st.dataframe(st.session_state['stage45_verification'].round(4), hide_index=True)
+        st.dataframe(st.session_state['stage45_step'].round(3), hide_index=True)
+        if abs(d30['v'] - base30['v']) < 1e-9 and abs(d30['tdry'] - base30['tdry']) < 1e-9:
+            st.markdown('**Верифікація: порівняння зі зональною моделлю етапу 15**')
+            st.session_state['stage45_cross'] = stage45_cross_check(p38, st.session_state)
+            st.dataframe(st.session_state['stage45_cross'].round(2))
+            st.caption('Етап 15 зупиняє кожну зону на кінцевій вологості, етап 38 — партію за середньою. Тому наприкінці сушіння криві розходяться.')
+        else:
+            st.caption('Порівняння з етапом 15 з’явиться, коли швидкість і температура на етапі 14 збігатимуться з підібраними.')
+    stage30_formulas_ui(45)
+
+with tab_final:
+    st.subheader('Етап 46. ' + STAGE_TITLES[46])
+    if not ready30:
+        st.info('Спершу має бути виконано розрахунок у вкладці 25.')
+    else:
+        st.dataframe(st.session_state['stage46_summary_table'], hide_index=True)
+        bad46 = st.session_state['stage39_checks'].query("Виконано == 'НІ'")
+        if len(bad46):
+            st.warning('Не виконано: ' + '; '.join(bad46['Перевірка'] + ' (' + bad46['Значення'] + ')') + '.')
+        st.caption('Результат розрахунковий. Він спирається на припущення етапів 26–42 і до дослідів етапів 43–45 не є валідованим.')
+        stage30_csv('CSV: підсумок', st.session_state['stage46_summary_table'], 'stage46_summary.csv')
+
+with tab_export:
+    st.subheader('Експорт усіх результатів')
+    st.caption('Архів є знімком поточної сесії. Розрахунки не повторюються, пропуски не замінюються нулями.')
+    if st.button('Сформувати ZIP із результатами всієї моделі', type='primary', key='export_build'):
+        with st.spinner('Формування архіву…'):
+            snapshot = {str(k): v for k, v in st.session_state.items() if not str(k).startswith(('export_', 'dl_', 'tpl4', 'up4', 'FormSubmitter'))}
+            st.session_state['export_zip_bytes'] = build_export_zip(snapshot)
+    if 'export_zip_bytes' in st.session_state:
+        st.download_button('Завантажити Solar_Dryer_All_Results.zip', data=st.session_state['export_zip_bytes'], file_name='Solar_Dryer_All_Results.zip', mime='application/zip', key='export_download')
