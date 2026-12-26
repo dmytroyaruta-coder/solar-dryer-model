@@ -1841,8 +1841,10 @@ def simulate_zonal_coupled_drying_stage15(
         dtype=float,
     )
 
-    source_initial_x_db = 0.159
-    source_initial_x_uncertainty = 0.001
+    # Ramaj et al. (2021), розд. 2.1: зерно 0,159 кг/кг перед дослідами
+    # зволожили до 0,282 ± 0,015 кг/кг d.b.; сушіння починалося з цього стану.
+    source_initial_x_db = 0.282
+    source_initial_x_uncertainty = 0.015
     source_upper_observed_x_db = (
         source_initial_x_db
         + source_initial_x_uncertainty
@@ -8891,12 +8893,14 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
 
     E = dict.fromkeys(('g_col', 'g_pv', 'col_gross', 'col_avail', 'col', 'ten', 'hx', 'hx_need', 'tank_loss', 'wall_in', 'wall_out', 'rec',
                        'air_in', 'air_out', 'vent', 'evap', 'grain_abs', 'pv', 'pv_curt', 'load', 'unmet', 'fan', 'pump_c', 'pump_h', 'ctrl',
-                       'bat_loss', 'cond_h', 'night_hx', 'wall_lat'), 0.0)
+                       'bat_loss', 'cond_h', 'night_hx', 'wall_lat',
+                       'use_col', 'use_water', 'use_pcm', 'use_ten', 'use_pv', 'use_bat', 'use_short'), 0.0)
     X = dict.fromkeys(('sun_col', 'sun_pv', 'col', 'ten_in', 'ten_out', 'tank_d', 'hx_w', 'hx_a', 'rec_h', 'rec_c', 'ch_in', 'ch_out', 'ch_w',
                        'ch_grain', 'ch_wall', 'fan_in', 'fan_out', 'exh', 'evap', 'bat', 'pump'), 0.0)
     Q = {m: dict.fromkeys(('Q2', 'Q4', 'Q5', 'Q6', 'Q9', 'Qабс', 'Qвтр', 'Q2a', 'Wв'), 0.0) for m in ('Заряд', 'Розряд')}
     m_evap = m_cond = m_vent = 0.0
     fan_on = coll_on = heat_on = tank_full = False
+    org_col = org_ten = 0.0  # запас теплоти в баку за походженням, кВт·год
     dry_h = wait_h = extrap_h = rec_cond_h = 0.0
     t_exh = None
     start_u = start_tw = start_soc = None
@@ -9154,6 +9158,22 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
             t0k, twk = ta + 273.15, tw + 273.15
             s_old = cw * math.log(twk) + (mp * pcm_entropy_kj_kg_k(tp, cfg) if exergy and mp > 0 else 0.0)
             tw_old = tw
+            # --- етап 40: звідки теплота, яку отримало повітря. Спершу поточне надходження в бак, решта — із запасу.
+            q_inp = q_col + q_ten
+            q_dir = min(q_hx, q_inp)
+            dir_col = q_dir * q_col / q_inp if q_inp > 0 else 0.0
+            dir_ten = q_dir - dir_col
+            q_store = q_hx - q_dir
+            org = org_col + org_ten
+            ten_part = q_store * (org_ten / org if org > 0 else 0.0)
+            out_w, out_p = max(0.0, q_hx + qloss + qpcm - q_inp), max(0.0, -qpcm)
+            pcm_part = (q_store - ten_part) * (out_p / (out_w + out_p) if out_w + out_p > 0 else 0.0)
+            E['use_col'] += dir_col * dth
+            E['use_ten'] += (dir_ten + ten_part) * dth
+            E['use_pcm'] += pcm_part * dth
+            E['use_water'] += (q_store - ten_part - pcm_part) * dth
+            keep = max(0.0, 1 - (q_store + max(0.0, qloss)) * dth / org) if org > 0 else 0.0
+            org_col, org_ten = org_col * keep + (q_col - dir_col) * dth, org_ten * keep + (q_ten - dir_ten) * dth
             tw += (q_col + q_ten - q_hx - qloss - qpcm) * dt / cw
             hp += qpcm * dt
             if mp > 0:
@@ -9171,6 +9191,11 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                 e_b -= ds / p['bat_eta'] * dth
                 E['bat_loss'] += ds * (1 / p['bat_eta'] - 1) * dth
                 short = -net - ds
+            if load > 0:
+                aux = (load - q_ten) * dth / load  # ТЕН показано окремо, як джерело теплоти
+                E['use_pv'] += aux * min(pv_kw, load)
+                E['use_bat'] += aux * max(0.0, load - pv_kw - short)
+                E['use_short'] += aux * short
             du = u_tank() - u_before
             mode = 'Заряд' if du > 0 else 'Розряд'
             if not pre:
@@ -9406,6 +9431,50 @@ def stage40_indicators(b, d, s) -> pd.DataFrame:
         ('Загальний ККД (випаровування / сонячна енергія на колекторі та ФЕМ)', pct(use, e['g_col'] + e['g_pv']), '%'),
     ]
     return pd.DataFrame(rows, columns=['Показник', 'Значення', 'Одиниця'])
+
+
+def stage40_sources(s) -> pd.DataFrame:
+    """Частка кожного джерела в енергії, використаній на сушіння партії (формули 40.5–40.6)."""
+    e = s['energy']
+    rows = [('Колектор напряму', 'Теплота', e['use_col']), ('Вода бака', 'Теплота', e['use_water']), ('PCM бака', 'Теплота', e['use_pcm']),
+            ('ТЕН', 'Теплота', e['use_ten']), ('Рекуператор', 'Теплота', e['rec']),
+            ('ФЕМ напряму', 'Електроенергія', e['use_pv']), ('АКБ', 'Електроенергія', e['use_bat'])]
+    t = pd.DataFrame([(n, k, max(0.0, x)) for n, k, x in rows], columns=['Джерело', 'Вид енергії', 'Енергія, кВт·год'])
+    v = t['Енергія, кВт·год']
+    t['Частка всієї енергії, %'] = 100 * v / max(1e-9, v.sum())
+    t['Частка у своєму виді, %'] = 100 * v / v.groupby(t['Вид енергії']).transform('sum').clip(lower=1e-9)
+    return t
+
+
+def stage40_source_scenarios(b, d, s, pv_enough, night='Провітрювання', allow_night_drying=False) -> pd.DataFrame:
+    """Ті самі частки за фактичної погоди та за похмурих сценаріїв етапу 39."""
+    f = b['params']['cloud']
+    c = dict(b, g=[x * f for x in b['g']], gpv=[x * f for x in b['gpv']])
+    cases = [('Фактична погода', s)]
+    for name, dd in ((f'Похмуро ({100 * f:.0f} % випромінювання)', d), (f'Похмуро, ФЕМ {pv_enough or 0:g} кВт'.replace('.', ','), dict(d, pv_kwp=pv_enough))):
+        if dd['pv_kwp'] is not None:
+            cases.append((name, simulate_dryer_stage38(c, dd, night=night, allow_night_drying=allow_night_drying)[1]))
+    parts = []
+    for name, q in cases:
+        t = stage40_sources(q)
+        t.insert(0, 'Сценарій', name)
+        t['Партію висушено'] = 'так' if q['finished'] else 'НІ'
+        parts.append(t)
+    return pd.concat(parts, ignore_index=True)
+
+
+def stage40_sources_chart(t: pd.DataFrame):
+    """Гістограма часток джерел енергії."""
+    import altair as alt
+    q = pd.DataFrame({'src': t['Джерело'], 'kind': t['Вид енергії'], 'kwh': t['Енергія, кВт·год'], 'pct': t['Частка всієї енергії, %']})
+    q['label'] = [f'{p:.1f} %'.replace('.', ',') for p in q['pct']]
+    base = alt.Chart(q).encode(
+        x=alt.X('src:N', sort=None, title=None, axis=alt.Axis(labelAngle=0, labelExpr="split(datum.label, ' ')", labelLimit=130, labelOverlap=False, ticks=False)),
+        y=alt.Y('pct:Q', title='Частка використаної енергії, %', scale=alt.Scale(domain=[0, max(10.0, 1.12 * float(q['pct'].max()))])))
+    bars = base.mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+        color=alt.Color('kind:N', title=None, scale=alt.Scale(domain=['Теплота', 'Електроенергія'], range=['#f47230', '#257de0']), legend=alt.Legend(orient='top')),
+        tooltip=[alt.Tooltip('src:N', title='Джерело'), alt.Tooltip('kwh:Q', title='кВт·год', format='.3f'), alt.Tooltip('pct:Q', title='Частка, %', format='.1f')])
+    return (bars + base.mark_text(dy=-10, fontSize=15, fontWeight='bold', color='#808080').encode(text='label:N')).properties(height=360)
 
 
 def stage40_patent_balance(s) -> pd.DataFrame:
@@ -9711,7 +9780,7 @@ EXPORT_STAGES = (
     ('Етап 20', 'construction_thermal_capacity_summary'), ('Етап 21', 'heat_loss_profile'), ('Етап 22', 'recuperation_profile'),
     ('Етап 23', 'heat_balance_profile'), ('Етап 24', 'stage24_corrected_heat_balance_profile'), ('Етап 25', 'stage25_collector_profile'),
     ('Етап 26', 'stage26_load_profile'), ('Етап 27', 'stage27_design_cfg'), ('Етап 28', 'stage28_sizing_table'), ('Етап 29', 'stage29_verified_profile'),
-    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'),
+    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
     ('Етап 41', 'stage41_table'), ('Етап 42: оптимізація', 'stage42_table'), ('Етап 42: невизначеність', 'stage42_mc_summary'),
     ('Етап 43', 'stage43_fits'), ('Етапи 44–45', 'stage45_metrics'), ('Етап 45: верифікація', 'stage45_verification'), ('Етап 46', 'stage46_summary_table'))
 
@@ -9866,7 +9935,9 @@ STAGE_FORMULAS = {
         ('40.1', 'питомі витрати енергії', 'SEC=(E_{HX}+E_{ел})/Δm_{в}', 'кВт·год на 1 кг видаленої води; $E_{ел}$ — електроенергія вентилятора, насосів і контролера за весь ряд.'),
         ('40.2', 'питоме вологовидалення', 'SMER=Δm_{в}/(E_{HX}+E_{ел})', 'кг води на 1 кВт·год.'),
         ('40.3', 'ККД сушіння', 'η_{суш}=Δm_{в}h_{fg}/(E_{HX}+E_{ел})', '$h_{fg}$ — теплота пароутворення, кВт·год/кг.'),
-        ('40.4', 'частка сонячної теплоти', 'f_{с}=E_{кол}/(E_{кол}+E_{ТЕН})', 'ТЕН також живиться від ФЕМ, тому зовнішньої енергії установка не споживає.')],
+        ('40.4', 'частка сонячної теплоти', 'f_{с}=E_{кол}/(E_{кол}+E_{ТЕН})', 'ТЕН також живиться від ФЕМ, тому зовнішньої енергії установка не споживає.'),
+        ('40.5', 'частка джерела у використаній енергії', 'f_{j}=100·E_{j}/ΣE_{j}', '$E_{j}$ — енергія, отримана від джерела $j$: колектора напряму, води бака, PCM, ТЕН, рекуператора, ФЕМ напряму, АКБ, кВт·год.'),
+        ('40.6', 'поділ теплоти HX за походженням', 'Q̇_{напр}=min(Q̇_{HX};Q̇_{кол}+Q̇_{ТЕН}),    Q̇_{зап}=Q̇_{HX}−Q̇_{напр}', '$Q̇_{напр}$ — теплота, яка надходить у бак і одразу йде в HX; $Q̇_{зап}$ — теплота із запасу бака. Запас ділиться між водою та PCM пропорційно теплоті, яку кожен із них віддає; теплота, раніше накопичена від ТЕН, належить ТЕН. Правило поділу — припущення.')],
     41: [
         ('41.1', 'питома ексергія вологого повітря', 'e_{x}=(c_{p,a}+c_{p,v}d)[T−T_{0}−T_{0}ln(T/T_{0})]+R_{a}T_{0}{(1+1,608d)ln[(1+1,608d_{0})/(1+1,608d)]+1,608d·ln(d/d_{0})}', '$T_{0}$, $d_{0}$ — поточні параметри зовнішнього повітря; температури в К.'),
         ('41.2', 'ексергія сонячного випромінювання (Petela)', 'Ex_{с}=AG_{POA}[1−4T_{0}/(3T_{с})+(T_{0}/T_{с})^{4}/3]', '$T_{с}$ = 5777 К.'),
@@ -11452,7 +11523,8 @@ with tab_kinetics:
 
     st.warning(
         "Експериментально валідованою для Page є область "
-        "T=10–50 °C, RH=20–60 %, v=0,15–1,00 м/с. "
+        "T=10–50 °C, RH=20–60 %, v=0,15–1,00 м/с, "
+        "початковий вологовміст зерна 0,282±0,015 кг/кг (≈22 % w.b.). "
         "У програмі значення k при виході RH за 20–60 % "
         "може бути обчислено як екстраполяція, але такі "
         "інтервали маркуються окремо і не вважаються "
@@ -12111,8 +12183,8 @@ with tab_coupled:
 
     st.markdown("#### 1. Обмеження вихідної Page-моделі")
 
-    source_x0 = 0.159
-    source_x0_unc = 0.001
+    source_x0 = 0.282
+    source_x0_unc = 0.015
     source_w0 = source_x0 / (1.0 + source_x0) * 100.0
 
     model_x0 = (
@@ -12123,7 +12195,7 @@ with tab_coupled:
     )
 
     st.write(
-        "Ramaj et al. (2021): "
+        "Ramaj et al. (2021), зерно перед сушінням зволожено до "
         f"**X₀={source_x0:.3f}±{source_x0_unc:.3f} кг/кг d.b.** "
         f"(≈ **{source_w0:.2f} % w.b.**). "
         "Наша модель: "
@@ -12136,6 +12208,11 @@ with tab_coupled:
             "Початкова частина процесу є екстраполяцією Page "
             "за станом продукту. Вона маркується окремо; "
             "штучний коригувальний коефіцієнт не вводиться."
+        )
+    else:
+        st.success(
+            "Початкова вологість зерна лежить у межах дослідів, "
+            "за якими визначено коефіцієнти Page."
         )
 
     if "heat_mass_transfer_input_profile" not in st.session_state:
@@ -14266,52 +14343,52 @@ with tab_construction_heating:
             default_geometry20 = pd.DataFrame(
                 [
                     {
-                        "include": False,
+                        "include": True,
                         "element_role": "Шар огородження",
                         "assembly": "Основне огородження",
-                        "component": "Внутрішній матеріальний шар",
+                        "component": "AISI 304, внутрішній лист",
                         "area_m2": enclosure_area20,
-                        "thickness_mm": 0.0,
-                        "density_kg_m3": 0.0,
-                        "cp_kj_kg_k": 0.0,
-                        "thermal_conductivity_w_m_k": 0.0,
-                        "source_note": "",
+                        "thickness_mm": 0.8,
+                        "density_kg_m3": 7900.0,
+                        "cp_kj_kg_k": 0.5,
+                        "thermal_conductivity_w_m_k": 15.0,
+                        "source_note": "Пропозиція: Outokumpu Core 304; товщина — припущення",
                     },
                     {
-                        "include": False,
+                        "include": True,
                         "element_role": "Шар огородження",
                         "assembly": "Основне огородження",
-                        "component": "Теплоізоляція",
+                        "component": "Теплоізоляція, мінеральна вата",
                         "area_m2": enclosure_area20,
-                        "thickness_mm": 0.0,
-                        "density_kg_m3": 0.0,
-                        "cp_kj_kg_k": 0.0,
-                        "thermal_conductivity_w_m_k": 0.0,
-                        "source_note": "",
+                        "thickness_mm": 50.0,
+                        "density_kg_m3": 40.0,
+                        "cp_kj_kg_k": 1.03,
+                        "thermal_conductivity_w_m_k": 0.037,
+                        "source_note": "Пропозиція: Knauf Power-TEK FM 040; товщина — припущення",
                     },
                     {
-                        "include": False,
+                        "include": True,
                         "element_role": "Шар огородження",
                         "assembly": "Основне огородження",
-                        "component": "Зовнішній матеріальний шар",
+                        "component": "AISI 304, зовнішній лист",
                         "area_m2": enclosure_area20,
-                        "thickness_mm": 0.0,
-                        "density_kg_m3": 0.0,
-                        "cp_kj_kg_k": 0.0,
-                        "thermal_conductivity_w_m_k": 0.0,
-                        "source_note": "",
+                        "thickness_mm": 0.8,
+                        "density_kg_m3": 7900.0,
+                        "cp_kj_kg_k": 0.5,
+                        "thermal_conductivity_w_m_k": 15.0,
+                        "source_note": "Пропозиція: Outokumpu Core 304; товщина — припущення",
                     },
                     {
-                        "include": False,
+                        "include": True,
                         "element_role": "Внутрішній елемент",
                         "assembly": "",
                         "component": "Лотки",
                         "area_m2": trays_area20,
-                        "thickness_mm": 0.0,
-                        "density_kg_m3": 0.0,
-                        "cp_kj_kg_k": 0.0,
-                        "thermal_conductivity_w_m_k": 0.0,
-                        "source_note": "",
+                        "thickness_mm": 0.6,
+                        "density_kg_m3": 7900.0,
+                        "cp_kj_kg_k": 0.5,
+                        "thermal_conductivity_w_m_k": 15.0,
+                        "source_note": "Пропозиція: AISI 304, еквівалентна товщина 0,6 мм — припущення",
                     },
                     {
                         "include": False,
@@ -14337,6 +14414,12 @@ with tab_construction_heating:
                 upgrade_stage20_components_for_linkage(
                     old_geometry20
                 )
+            )
+
+            st.caption(
+                "Таблицю вже заповнено пропозицією. Заміни значення на дані "
+                "своєї конструкції та натисни «Зберегти дані п.20». "
+                "Раму ввімкни, коли відомі її площа, товщина й матеріал."
             )
 
             with st.form(
@@ -16597,6 +16680,7 @@ with tab_solar_collector:
         )
 
         st.caption(
+            "Таблицю вже заповнено пропозицією; її можна змінити. "
             "Параметри вводяться один раз і застосовуються після натискання "
             "кнопки «Зберегти параметри п.25». "
             "η₀, a₁ та a₂ потрібно брати з паспорта або сертифіката "
@@ -16607,16 +16691,16 @@ with tab_solar_collector:
         default_collector25 = pd.DataFrame(
             [
                 {
-                    "tilt_deg": None,
-                    "azimuth_deg": None,
-                    "ground_albedo": None,
-                    "gross_area_m2": None,
-                    "eta0": None,
-                    "a1_w_m2_k": None,
-                    "a2_w_m2_k2": None,
-                    "reference_inlet_temp_c": None,
+                    "tilt_deg": 40.0,
+                    "azimuth_deg": 180.0,
+                    "ground_albedo": 0.2,
+                    "gross_area_m2": 8.24,
+                    "eta0": 0.753,
+                    "a1_w_m2_k": 3.17,
+                    "a2_w_m2_k2": 0.012,
+                    "reference_inlet_temp_c": 50.0,
                     "fluid_rise_k": 10.0,
-                    "source_note": "",
+                    "source_note": "Пропозиція: 4 × Hewalex KS 2100F TP AC, Solar Keymark 011-7S2822 F; β, γc, ρg, Ti,ref — припущення",
                 }
             ]
         )
@@ -16662,7 +16746,7 @@ with tab_solar_collector:
                     "gross_area_m2": st.column_config.NumberColumn(
                         "Ag, м²",
                         min_value=0.0,
-                        step=0.1,
+                        step=0.01,
                         format="%.3f",
                         help="Сумарна брутто-площа колекторів. Може залишатися порожньою для питомого розрахунку.",
                     ),
@@ -17591,7 +17675,7 @@ with tab_storage_verification:
 # 25–33. ЕТАПИ 30–46 ТА ЕКСПОРТ
 # =====================================================================
 STAGE30_RESULT_KEYS = ('stage30_fingerprint', 'stage30_base', 'stage39_design', 'stage38_profile', 'stage38_summary', 'stage36_night_table', 'stage39_equipment',
-    'stage39_checks', 'stage39_reserve', 'stage40_table', 'stage40_patent', 'stage41_table', 'stage41_overall', 'stage42_table', 'stage42_best', 'stage42_sensitivity',
+    'stage39_checks', 'stage39_reserve', 'stage40_table', 'stage40_sources', 'stage40_patent', 'stage41_table', 'stage41_overall', 'stage42_table', 'stage42_best', 'stage42_sensitivity',
     'stage42_mc_samples', 'stage42_mc_summary', 'stage45_verification', 'stage45_step', 'stage45_cross', 'stage46_summary_table')
 
 
@@ -17687,7 +17771,7 @@ with tab_heat_exchanger:
                         'stage39_design': design30, 'stage38_profile': prof38, 'stage38_summary': sum38, 'stage36_night_table': pd.DataFrame(rows36),
                         'stage39_equipment': stage39_equipment_table(base30, design30), 'stage39_checks': stage39_checks(base30, design30, sum38),
                         'stage39_reserve': res39, 'stage39_reserve_pv': {'pv_kw': enough39}, 'stage40_table': stage40_indicators(base30, design30, sum38),
-                        'stage40_patent': stage40_patent_balance(sum38), 'stage41_table': stage41_exergy_table(sum38), 'stage41_overall': stage41_overall(sum38),
+                        'stage40_sources': stage40_source_scenarios(base30, design30, sum38, enough39, night30, night_dry30), 'stage40_patent': stage40_patent_balance(sum38), 'stage41_table': stage41_exergy_table(sum38), 'stage41_overall': stage41_overall(sum38),
                         'stage42_sensitivity': stage42_sensitivity(base30, design30, night30), 'stage45_verification': ver45, 'stage45_step': step45})
                     st.session_state['stage46_summary_table'] = stage46_summary(base30, design30, sum38, st.session_state['stage41_overall'])
                     st.session_state['stage30_fingerprint'] = finger30
@@ -17821,6 +17905,20 @@ with tab_indicators:
         st.info('Спершу має бути виконано розрахунок у вкладці 25.')
     else:
         st.markdown('#### Етап 40. ' + STAGE_TITLES[40])
+        all40 = st.session_state['stage40_sources']
+        st.markdown('**Графік 40.1 — частка кожного джерела у використаній енергії, %**')
+        case40 = st.radio('Погода', list(all40['Сценарій'].unique()), horizontal=True, key='s40_case', help='Похмурі сценарії — ті самі, що на етапі 39.')
+        src40 = all40[all40['Сценарій'] == case40]
+        st.altair_chart(stage40_sources_chart(src40))
+        st.dataframe(src40.drop(columns=['Сценарій', 'Партію висушено']).round(2), hide_index=True)
+        if src40['Партію висушено'].iloc[0] == 'НІ':
+            st.warning('За цього сценарію партію не висушено: частки стосуються лише тієї енергії, яку вдалося використати.')
+        if src40.loc[src40['Джерело'] == 'ТЕН', 'Енергія, кВт·год'].iloc[0] < 0.0005:
+            st.caption('ТЕН у цьому сценарії не дав теплоти повітрю: він резервний, живиться лише від ФЕМ та АКБ і вмикається, коли бак холодніший за потрібний.')
+        st.caption(f"Усього за весь розрахунковий ряд {src40['Енергія, кВт·год'].sum():.2f} кВт·год. «Колектор напряму» — теплота, яка пройшла крізь бак одразу в повітря; "
+                   '«Вода бака» й «PCM бака» — раніше накопичена теплота колектора. Рекуператор не виробляє теплоту, а повертає її з відпрацьованого повітря. '
+                   'Електроенергія — вентилятор, насоси й контролер; електроенергію ТЕН показано як теплоту, щоб не врахувати її двічі.')
+        stage30_csv('CSV: частки джерел енергії', all40, 'stage40_energy_sources.csv')
         st.dataframe(st.session_state['stage40_table'].round(3), hide_index=True)
         st.caption('Показники з приміткою «за весь ряд» охоплюють і попередній заряд: колектор працює довше, ніж триває сушіння однієї партії.')
         st.markdown('#### Етап 41. ' + STAGE_TITLES[41])
