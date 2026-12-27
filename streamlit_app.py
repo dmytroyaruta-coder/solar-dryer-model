@@ -15,6 +15,7 @@ from timezonefinder import TimezoneFinder
 
 
 NASA_POWER_URL = "https://power.larc.nasa.gov/api/temporal/hourly/point"
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 NASA_PARAMETERS: dict[str, str] = {
     "ALLSKY_SFC_SW_DWN": "Сумарне короткохвильове випромінювання на горизонтальну поверхню",
@@ -619,6 +620,33 @@ def fetch_nasa_power(
     parameter_metadata = payload.get("parameters", {})
 
     return frame, status, response.url, parameter_metadata
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_open_meteo_forecast(latitude: float, longitude: float, timezone_name: str) -> pd.DataFrame:
+    """Погодинний прогноз Open-Meteo на 14 діб і дві минулі доби, приведений до назв та одиниць NASA POWER."""
+    names = {"shortwave_radiation": "ALLSKY_SFC_SW_DWN", "direct_normal_irradiance": "ALLSKY_SFC_SW_DNI", "diffuse_radiation": "ALLSKY_SFC_SW_DIFF",
+             "temperature_2m": "T2M", "relative_humidity_2m": "RH2M", "dew_point_2m": "T2MDEW", "wind_speed_10m": "WS10M", "surface_pressure": "PS"}
+    try:
+        response = requests.get(OPEN_METEO_URL, params={
+            "latitude": round(float(latitude), 2), "longitude": round(float(longitude), 2), "hourly": ",".join(names),
+            "past_days": 2, "forecast_days": 14, "timezone": "UTC", "wind_speed_unit": "ms"}, timeout=45)
+        response.raise_for_status()
+        frame = pd.DataFrame(response.json()["hourly"])
+    except (requests.RequestException, ValueError, KeyError) as exc:
+        raise RuntimeError("Не вдалося отримати прогноз Open-Meteo. Перевір інтернет і спробуй пізніше.") from exc
+    return open_meteo_to_nasa(frame.rename(columns=names), timezone_name)
+
+
+def open_meteo_to_nasa(frame: pd.DataFrame, timezone_name: str) -> pd.DataFrame:
+    """Випромінювання Open-Meteo є середнім за попередню годину, а в NASA POWER — за наступну, тому його зсунуто на годину."""
+    frame = frame.set_index(pd.to_datetime(frame["time"], utc=True)).drop(columns="time").apply(pd.to_numeric, errors="coerce")
+    frame[SOLAR_COLUMNS] = frame[SOLAR_COLUMNS].shift(-1)
+    frame["PS"] = frame["PS"] / 10.0  # гПа → кПа
+    frame = frame.dropna()
+    frame.index = frame.index.tz_convert(timezone_name)
+    frame.index.name = "time_local"
+    return frame
 
 
 def build_10min_weather(
@@ -9065,7 +9093,7 @@ NIGHT_MODES = ('Без дії', 'Провітрювання', 'Підігрів'
 
 
 def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання', allow_night_drying=False, max_substep_s=120.0,
-                           exergy=False, reload_h=None, loads=None) -> tuple[pd.DataFrame, dict]:
+                           exergy=False, reload_h=None, loads=None, max_batch_h=None) -> tuple[pd.DataFrame, dict]:
     """
     Етапи 35–38. Єдина часова модель: колектор, бак із PCM, ТЕН, HX, рекуператор, зерно по зонах,
     огородження, ФЕМ, АКБ та автоматичне керування. На кожному підкроці стан повітря після
@@ -9074,6 +9102,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
     Режим бака визначає програма за чистим тепловим потоком, а не ручні клапани.
     reload_h — тривалість перезавантаження; якщо задано, партії йдуть одна за одною (цикл завантажень).
     loads — після якого завантаження закінчити розрахунок; None — рахувати весь ряд погоди.
+    max_batch_h — припинити розрахунок, коли партія лежить у камері довше за цей час.
     """
     import math
     if night not in NIGHT_MODES:
@@ -9155,7 +9184,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
     u0, hg0, uw0, eb0 = u_tank(), h_grain(), u_wall(), e_b
     rows = []
     batches, reload_left, first_i, swap_h, swap_w, wait_cold, wait_el = [], 0.0, None, 0.0, 0.0, 0.0, 0.0
-    all_dry = False
+    all_dry = overdue = False
     amb_start = abs(b['tg0'] - b['ta'][n0]) < 0.05
     use_keys = ('use_col', 'use_water', 'use_pcm', 'use_ten', 'use_pv', 'use_bat')
     rv = 0.4615
@@ -9324,19 +9353,6 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                     r['t_out'] += te
                     r['rh_out'] += moist_rh(te, wz, pk)
                     r['dry'] += 1
-                    if sum(x) / nz <= xt + 1e-9 and end_time is None:
-                        end_time = b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1))
-                    if reload_h is not None and sum(x) / nz <= xt + 1e-9:
-                        # партію вивантажено, у камеру завантажено нову
-                        batches.append({'batch': len(batches) + 1, 'start': first_i, 'end': b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1)),
-                                        'drying_h': dry_h - first_h, 'moisture_wb_pct': 100 * sum(x) / nz / (1 + sum(x) / nz), 'grain_temp_c': sum(tg) / nz,
-                                        'spread_wb_pct': 100 * x[-1] / (1 + x[-1]) - 100 * x[0] / (1 + x[0])})
-                        all_dry = loads is not None and len(batches) >= loads
-                    if reload_h is not None and sum(x) / nz <= xt + 1e-9 and not all_dry:
-                        h_old, x_old = h_grain(), sum(x) / nz
-                        x, tg = [x0] * nz, [ta if amb_start else b['tg0']] * nz
-                        swap_h, swap_w = swap_h + h_grain() - h_old, swap_w + md * (x0 - x_old)
-                        reload_left, first_i, t_exh, fan_on = float(reload_h), None, None, False
                 else:
                     wait_el, wait_cold = (wait_el + dth, wait_cold) if drying else (wait_el, wait_cold + dth)
                     drying = False
@@ -9415,6 +9431,24 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                 q_prod = (qn - qw - q_v) * dth - (me + mc) * (2501 + 1.86 * t1) / 3600
                 q_hx += qn
                 q_need += qn
+            # --- кінець партії: потрібної вологості досягнуто під час сушіння або нічного провітрювання
+            if not pre and sum(x) / nz <= xt + 1e-9:
+                now_t = b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1))
+                if end_time is None:
+                    end_time = now_t
+                if reload_h is not None and not all_dry:
+                    # партію вивантажено, у камеру завантажено нову
+                    if first_i is None:
+                        first_i, first_h = (batches[-1]['end'] + pd.Timedelta(hours=float(reload_h)) if batches else b['index'][n0]), dry_h
+                    batches.append({'batch': len(batches) + 1, 'start': first_i, 'end': now_t,
+                                    'drying_h': dry_h - first_h, 'moisture_wb_pct': 100 * sum(x) / nz / (1 + sum(x) / nz), 'grain_temp_c': sum(tg) / nz,
+                                    'spread_wb_pct': 100 * x[-1] / (1 + x[-1]) - 100 * x[0] / (1 + x[0])})
+                    all_dry = loads is not None and len(batches) >= loads
+                    if not all_dry:
+                        h_old, x_old = h_grain(), sum(x) / nz
+                        x, tg = [x0] * nz, [ta if amb_start else b['tg0']] * nz
+                        swap_h, swap_w = swap_h + h_grain() - h_old, swap_w + md * (x0 - x_old)
+                        reload_left, first_i, t_exh, fan_on = float(reload_h), None, None, False
             # --- бак: межа Tmax обмежує прийом теплоти колектора
             qloss = uat * (tw - ta)
             qpcm = 0.0
@@ -9537,6 +9571,11 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
             rows[-1].update({'batch': 0 if pre else batch0, 'day_mode': bool(b['day'][i]), 'reload_h_left': reload_left, 'dry_share': r['dry'] / ns}, **{k_ + '_kwh': E[k_] - v_ for k_, v_ in zip(use_keys, use0)})
         if all_dry:
             break
+        if max_batch_h is not None and not pre:
+            loaded = batches[-1]['end'] + pd.Timedelta(hours=float(reload_h or 0.0)) if batches else b['index'][n0]
+            if (b['index'][i] + pd.Timedelta(seconds=step_s) - loaded).total_seconds() / 3600 > max_batch_h + 1e-9:
+                overdue = True
+                break
     prof = pd.DataFrame(rows, index=pd.DatetimeIndex(b['index'][:len(rows)], name='time_local'))
     wb = [100 * xx / (1 + xx) for xx in x]
     dur = prof[prof['fan_on']]
@@ -9558,7 +9597,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
         water_temp_start_c=start_tw, tank_energy_start_kwh=start_u, tank_soc_start_pct=100 * min(1.0, max(0.0, start_u / e_nom)) if e_nom > 0 else 0.0,
         battery_soc_start_pct=start_soc, final_water_c=tw, tank_capacity_kwh=e_nom, tank_change_kwh=u_tank() - u0, battery_change_kwh=e_b - eb0,
         min_battery_soc_pct=float(prof['battery_soc_pct'].min()), residual_tank_kwh=res_tank, residual_chamber_kwh=res_ch,
-        residual_wall_kwh=res_wall, residual_electric_kwh=res_el, residual_water_kg=res_water, substep_s=dt, all_loads_dry=all_dry)
+        residual_wall_kwh=res_wall, residual_electric_kwh=res_el, residual_water_kg=res_water, substep_s=dt, all_loads_dry=all_dry, **({'overdue': overdue} if max_batch_h is not None else {}))
     if reload_h is not None:
         s.update(batches=pd.DataFrame(batches, columns=['batch', 'start', 'end', 'drying_h', 'moisture_wb_pct', 'grain_temp_c', 'spread_wb_pct']), wait_cold_h=wait_cold, wait_power_h=wait_el)
     return prof, s
@@ -9804,15 +9843,16 @@ def stage40_sources_chart(t: pd.DataFrame):
 
 # ---- Час на задану кількість завантажень (доповнення до етапу 38) ---------------
 
-def cycle_extend_base(b, days, latitude, longitude, day_start, day_end) -> dict:
-    """Додає до ряду погоди наступні доби NASA POWER; самі дані етапів 8–25 не змінюються."""
+def cycle_extend_base(b, days, latitude, longitude, day_start, day_end, hourly=None) -> dict:
+    """Додає до ряду погоди наступні доби NASA POWER (або з готових погодинних даних hourly); самі дані етапів 8–25 не змінюються."""
     step = pd.Timedelta(minutes=b['step_min'])
     start = b['index'][-1] + step
     end = start + pd.Timedelta(days=int(days))
     idx = pd.date_range(start=start, end=end, freq=step, inclusive='left')
     line = pd.DataFrame({'operating_mode': ['Денний режим' if is_day_mode(t, day_start, day_end) else 'Нічний режим' for t in idx],
                          'elapsed_hours': (idx - b['index'][b['n0']]).total_seconds() / 3600.0}, index=idx)
-    hourly = fetch_nasa_power(float(latitude), float(longitude), start.isoformat(), end.isoformat(), str(start.tz))[0]
+    if hourly is None:
+        hourly = fetch_nasa_power(float(latitude), float(longitude), start.isoformat(), end.isoformat(), str(start.tz))[0]
     air = calculate_psychrometric_state(build_10min_weather(hourly, line))
     col, p = b['col'], b['params']
 
@@ -9885,6 +9925,144 @@ def loads_add_summary(table, info) -> pd.DataFrame:
     top = pd.DataFrame([('Завантаження', 'Кількість завантажень', str(info['loads'])),
                         ('Завантаження', 'Час до висихання всіх завантажень, год', f"{info['hours']:.1f}" if info['dry'] else '—'), ('Завантаження', 'Готово', info['ready'])], columns=table.columns)
     return pd.concat([top, table[table['Група'] != 'Завантаження']], ignore_index=True)
+
+
+# ---- Чи завантажувати партію: прогноз на найближчі доби та перевірка за минулі роки (формула 38.7) ----
+PLAN_ROW_KEYS = ('index', 'ta', 'g', 'gpv', 'w', 'pk', 'ws', 'day')
+
+
+def plan_weather(b, first, days, latitude, longitude, day_start, day_end, hourly=None) -> dict:
+    """Окремий ряд погоди на days діб від моменту first; обладнання й продукт беруться з b."""
+    step = pd.Timedelta(minutes=b['step_min'])
+    q = dict(b, index=[first - step], n0=0, **{k: [] for k in PLAN_ROW_KEYS[1:]})
+    q = cycle_extend_base(q, days, latitude, longitude, day_start, day_end, hourly)
+    q['index'] = q['index'][1:]
+    return q
+
+
+def plan_window(q, i, b) -> dict:
+    """Розрахунок зі стартом на кроці i: перед ним такий самий попередній заряд бака, як на етапі 26."""
+    n0 = b['n0']
+    c = dict(q, n0=n0, **{k: q[k][i - n0:] for k in PLAN_ROW_KEYS})
+    for k, v in (('w', 0.0), ('pk', 101.325), ('ws', 0.0), ('day', False)):
+        c[k] = [v] * n0 + c[k][n0:]
+    c['tg0'] = c['ta'][n0] if abs(b['tg0'] - b['ta'][n0]) < 0.05 else b['tg0']
+    return c
+
+
+def plan_loads(q, d, b, first, last, reload_h, night, clock, limit_h, most=None) -> list:
+    """
+    Формула 38.7. Партію завантажують, лише якщо вона висохне не пізніше ніж за limit_h годин.
+    Якщо ні, камера стоїть порожня, а рішення повторюють наступного ранку в той самий час.
+    ok: True — завантажувати, False — чекати, None — ряду погоди не вистачає.
+    """
+    idx, out, start, dried = pd.DatetimeIndex(q['index']), [], first, 0
+    gap = pd.Timedelta(hours=float(reload_h))
+    while start <= last:
+        i = int(idx.searchsorted(start))
+        if i >= len(idx):
+            break
+        s = simulate_dryer_stage38(plan_window(q, i, b), d, night=night, allow_night_drying=clock, max_substep_s=300.0, reload_h=reload_h,
+                                   loads=most - dried if most else None, max_batch_h=limit_h)[1]
+        t = idx[i]
+        for end in s['batches']['end']:
+            if t > last:
+                break
+            out.append(dict(load=t, ready=end, hours=(end - t).total_seconds() / 3600, ok=True))
+            t, dried = end + gap, dried + 1
+        if t > last or (most and dried >= most):
+            break
+        out.append(dict(load=t, ready=pd.NaT, hours=float('nan'), ok=False if s['overdue'] else None))
+        if not s['overdue']:
+            break
+        start = t.normalize() + (first - first.normalize())
+        while start <= t:
+            start += pd.Timedelta(days=1)
+    return out
+
+
+def plan_sun(q, t) -> float:
+    """Опромінення колектора від моменту t до кінця наступної доби, кВт·год/м²."""
+    idx = pd.DatetimeIndex(q['index'])
+    a, z = idx.searchsorted(t), idx.searchsorted(t.normalize() + pd.Timedelta(days=2))
+    return sum(q['g'][a:z]) * q['step_min'] / 60000
+
+
+def advice_make(b, d, hourly, first, latitude, longitude, day_start, day_end, reload_h, loads, night, clock, limit_h, now) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Порада за прогнозом: скільки партій завантажити з моменту first, а якщо жодної — коли наступна нагода."""
+    begin = first - pd.Timedelta(minutes=b['step_min'] * b['n0'])
+    days = int((hourly.index[-1] - begin) / pd.Timedelta(days=1))
+    if begin < hourly.index[0] or days < 2:
+        raise RuntimeError('Прогноз не охоплює цю дату. Обери ближчу дату завантаження.')
+    q = plan_weather(b, begin, days, latitude, longitude, day_start, day_end, hourly)
+    plan = plan_loads(q, d, b, first, first + pd.Timedelta(days=7), reload_h, night, clock, limit_h, loads)
+    now_ok = next((k for k, r in enumerate(plan) if not r['ok']), len(plan))
+    rows, n = [], 0
+    for r in plan:
+        n += bool(r['ok'])
+        far = r['load'] >= now.normalize() + pd.Timedelta(days=2)  # точність прогнозу перевірено лише для сьогодні й завтра
+        rows.append({'Коли вирішувати': r['load'].strftime('%d.%m %H:%M'), 'Рішення': {True: f'завантажити {n}-у партію', False: 'чекати', None: 'прогнозу не вистачає'}[r['ok']],
+                     'Висохне': r['ready'].strftime('%d.%m %H:%M') if r['ok'] else f'довше за {limit_h:.0f} год' if r['ok'] is False else '—', 'Час, год': f"{r['hours']:.1f}" if r['ok'] else '—',
+                     'Сонце за 2 доби, кВт·год/м²': plan_sun(q, r['load']), 'Надійність прогнозу': 'орієнтовно, перевір ще раз' if far else 'достатня'})
+    sun = pd.Series(q['g'], index=pd.DatetimeIndex(q['index'])).loc[first.normalize():]
+    sun = sun.loc[:sun.index[-1].normalize() - pd.Timedelta(seconds=1)]  # лише повні доби
+    sun = sun.groupby(sun.index.strftime('%d.%m'), sort=False).sum() * b['step_min'] / 60000
+    later = next((r['load'] for r in plan[now_ok:] if r['ok']), None)
+    info = dict(now=now_ok, far=bool(first >= now.normalize() + pd.Timedelta(days=2)), loads=int(loads), first=first.strftime('%d.%m %H:%M'), limit_h=float(limit_h), unknown=bool(plan and now_ok < len(plan) and plan[now_ok]['ok'] is None),
+                ready=plan[now_ok - 1]['ready'].strftime('%d.%m %H:%M') if now_ok else '', later=later.strftime('%d.%m %H:%M') if later is not None else '',
+                checked=max((r['load'] for r in plan if r['ok'] is False), default=first).strftime('%d.%m'))
+    return pd.DataFrame(rows), pd.DataFrame({'Доба': sun.index, 'Сонце на колектор, кВт·год/м²': sun.values}), info
+
+
+def season_check(b, d, since, until, clock_time, years, latitude, longitude, day_start, day_end, reload_h, night, clock, limit_h, progress=None) -> tuple[pd.DataFrame, pd.DataFrame, list]:
+    """Скільки партій висохло б за той самий період у кожному з минулих років: за правилом 38.7 і без нього. Погоду вважаємо відомою наперед."""
+    tz, warm = b['index'][0].tz, pd.Timedelta(minutes=b['step_min'] * b['n0'])
+    tail = int(-(-limit_h // 24)) + 1
+    rows, parts, skipped, y = [], [], [], pd.Timestamp.now(tz=tz).year
+    while len(rows) < years and len(skipped) < 3 and y >= 2001:
+        first = pd.Timestamp(datetime(y, since.month, min(since.day, 28) if since.month == 2 else since.day, clock_time.hour, clock_time.minute), tz=tz)
+        last = pd.Timestamp(datetime(y + ((until.month, until.day) < (since.month, since.day)), until.month, min(until.day, 28) if until.month == 2 else until.day, 23, 59), tz=tz)
+        days = (last.normalize() - first.normalize()).days + 1 + tail
+        if first + pd.Timedelta(days=days) > pd.Timestamp.now(tz=tz):
+            y -= 1
+            continue
+        if progress:
+            progress(len(rows) / years, f'{y} рік…')
+        try:
+            q = plan_weather(b, first - warm, days + -(-b['n0'] * b['step_min'] // 1440), latitude, longitude, day_start, day_end)
+        except RuntimeError:
+            skipped.append(y)
+            y -= 1
+            continue
+        plan = pd.DataFrame(plan_loads(q, d, b, first, last, reload_h, night, clock, limit_h), columns=['load', 'ready', 'hours', 'ok'])
+        good = plan[plan['ok'] == True]  # noqa: E712
+        c = plan_window(q, b['n0'], b)
+        s = simulate_dryer_stage38(c, d, night=night, allow_night_drying=clock, max_substep_s=300.0, reload_h=reload_h)[1]
+        t, blind = first, []
+        for end in list(s['batches']['end']) + [None]:
+            if t > last:
+                break
+            stop = end if end is not None else c['index'][-1] + pd.Timedelta(minutes=b['step_min'])
+            blind.append((stop - t).total_seconds() / 3600)
+            t = stop + pd.Timedelta(hours=float(reload_h))
+            if end is None:
+                break
+        rows.append({'Рік': y, 'Партій висушено': len(good), 'Продукту, кг': len(good) * b['mass'], 'Рішень «чекати»': int((plan['ok'] == False).sum()),  # noqa: E712
+                     'Типовий час партії, год': float(good['hours'].median()), 'Найдовша партія, год': float(good['hours'].max()),
+                     'Без правила: завантажено': len(blind), f'Без правила: сохли довше за {limit_h:.0f} год': sum(h > limit_h for h in blind),
+                     'Без правила: найдовша, год': max(blind)})
+        parts.append(good.assign(year=y)[['year', 'load', 'ready', 'hours']])
+        y -= 1
+    return pd.DataFrame(rows), pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(), skipped
+
+
+def season_chart(t: pd.DataFrame):
+    """Кількість висушених партій за роками."""
+    import altair as alt
+    q = pd.DataFrame({'y': t['Рік'].astype(str), 'n': t['Партій висушено']}).sort_values('y')
+    base = alt.Chart(q).encode(x=alt.X('y:N', title=None, axis=alt.Axis(labelAngle=0, ticks=False)), y=alt.Y('n:Q', title='Партій висушено', axis=alt.Axis(tickMinStep=1)),
+                               tooltip=[alt.Tooltip('y:N', title='Рік'), alt.Tooltip('n:Q', title='Партій')])
+    return (base.mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4, color='#257de0') + base.mark_text(dy=-10, fontSize=14, color='#808080').encode(text='n:Q')).properties(height=280)
 
 
 # ---- Цикл завантажень: партії одна за одною (доповнення до етапу 38) ---------------
@@ -10388,7 +10566,7 @@ EXPORT_STAGES = (
     ('Етап 20', 'construction_thermal_capacity_summary'), ('Етап 21', 'heat_loss_profile'), ('Етап 22', 'recuperation_profile'),
     ('Етап 23', 'heat_balance_profile'), ('Етап 24', 'stage24_corrected_heat_balance_profile'), ('Етап 25', 'stage25_collector_profile'),
     ('Етап 26', 'stage26_load_profile'), ('Етап 27', 'stage27_design_cfg'), ('Етап 28', 'stage28_sizing_table'), ('Етап 29', 'stage29_verified_profile'),
-    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Час на завантаження', 'loads_time_table'), ('Цикл завантажень', 'cycle_table'), ('Цикл завантажень: джерела енергії', 'cycle_sources'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
+    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Час на завантаження', 'loads_time_table'), ('Порада за прогнозом', 'advice_table'), ('Партії за минулі роки', 'season_table'), ('Цикл завантажень', 'cycle_table'), ('Цикл завантажень: джерела енергії', 'cycle_sources'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
     ('Етап 41', 'stage41_table'), ('Етап 42: оптимізація', 'stage42_table'), ('Етап 42: невизначеність', 'stage42_mc_summary'),
     ('Етап 43', 'stage43_fits'), ('Етапи 44–45', 'stage45_metrics'), ('Етап 45: верифікація', 'stage45_verification'), ('Етап 46', 'stage46_summary_table'))
 
@@ -10541,7 +10719,8 @@ STAGE_FORMULAS = {
         ('38.3', 'баланс шини постійного струму', 'E_{ФЕМ}+E_{дефіцит}=E_{нав}+E_{надл}+E_{втр,АКБ}+ΔE_{АКБ}', '$E_{надл}$ — невикористана енергія ФЕМ.'),
         ('38.4', 'цикл завантажень: зміна партії', 'X_{ср}≤X_{к}  →  N=N+1,  X=X_{0},  T_{p}=T_{a}', '$N$ — кількість висушених партій. Нова партія починає сохнути після перезавантаження тривалістю $τ_{зав}$.'),
         ('38.5', 'цикл завантажень: баланс камери зі зміною партій', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}+Σ(H_{нова}−H_{суха})', '$H_{нова}$, $H_{суха}$ — ентальпія завантаженого вологого та вивантаженого сухого продукту.'),
-        ('38.6', 'час на задану кількість завантажень', 'τ_{N}=t_{кін,N}−t_{поч}', '$t_{поч}$ — початок процесу; $t_{кін,N}$ — момент, коли $X_{ср}≤X_{к}$ для останнього завантаження $N$. До $τ_{N}$ входять сушіння, ночі, очікування теплоти й перезавантаження. Ряд погоди програма подовжує сама.')],
+        ('38.6', 'час на задану кількість завантажень', 'τ_{N}=t_{кін,N}−t_{поч}', '$t_{поч}$ — початок процесу; $t_{кін,N}$ — момент, коли $X_{ср}≤X_{к}$ для останнього завантаження $N$. До $τ_{N}$ входять сушіння, ночі, очікування теплоти й перезавантаження. Ряд погоди програма подовжує сама.'),
+        ('38.7', 'умова завантаження партії', 'τ_{j}=t_{кін,j}−t_{зав,j}≤τ_{max}', '$t_{зав,j}$ — момент завантаження партії $j$; $t_{кін,j}$ — момент, коли вона висохне за прогнозом погоди; $τ_{max}$ — найдовше допустиме перебування вологої партії в камері (припущення). Якщо умову не виконано, партію не завантажують і повторюють перевірку наступного ранку.')],
     39: [
         ('39.1', 'умова достатності бака', 'τ_{очік}=0  і  1−E_{HX}/E_{потр}≤δ', '$τ_{очік}$ — час, коли сушіння чекає на теплоту; $δ$ — допустима частка непокритої потреби. Береться найменша енергоємність, що виконує умову за розрахункової погоди.'),
         ('39.2', 'потужність ТЕН', 'P_{ТЕН}≥k_{ТЕН}E_{потр}/τ_{вип}', '$k_{ТЕН}$ — частка потреби партії; $τ_{вип}$ — випередження, год. Це верхня межа; остаточну потужність обмежує формула 39.3.'),
@@ -10948,6 +11127,8 @@ with tab_process:
             index=1,
             key="model_step_minutes",
         )
+
+    advice_slot = st.container()
 
     # Ряд погоди для етапів 3–33 охоплює одну партію, ніч і наступний день; далі його подовжує розрахунок завантажень.
     process_duration_hours = process_auto_hours(
@@ -18454,7 +18635,8 @@ with tab_storage_verification:
 STAGE30_RESULT_KEYS = ('stage30_fingerprint', 'stage30_base', 'stage39_design', 'stage38_profile', 'stage38_summary', 'stage36_night_table', 'stage39_equipment',
     'stage39_checks', 'stage39_reserve', 'stage40_table', 'stage40_sources', 'stage40_patent', 'stage41_table', 'stage41_overall', 'stage42_table', 'stage42_best', 'stage42_sensitivity',
     'stage42_mc_samples', 'stage42_mc_summary', 'stage45_verification', 'stage45_step', 'stage45_cross', 'stage46_summary_table',
-    'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources', 'loads_fingerprint', 'loads_time_table', 'loads_summary')
+    'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources', 'loads_fingerprint', 'loads_time_table', 'loads_summary',
+    'advice_table', 'advice_sun', 'advice_info', 'season_table', 'season_loads', 'season_info')
 
 
 def loads_ui() -> None:
@@ -18471,6 +18653,106 @@ def loads_ui() -> None:
     if not info['safe']:
         st.warning('За слабкого сонця бракує електроенергії або є конденсат: дивись останні стовпці таблиці. Щоб програма підібрала автономне обладнання, обери у вкладці 27 дію «Підігрів і провітрювання».'
                    if st.session_state.get('s36_night') != NIGHT_AUTONOMOUS else 'За слабкого сонця бракує електроенергії або є конденсат: дивись останні стовпці таблиці.')
+
+
+def advice_ui(b, d, night, clock, finger) -> None:
+    """Вкладка 2: чи завантажувати партію за прогнозом погоди."""
+    st.markdown('#### Чи завантажувати партію? Порада за прогнозом')
+    if d is None:
+        st.caption('Порада з’явиться після розрахунку у вкладці 25.')
+        return
+    tz = b['index'][0].tz
+    now = pd.Timestamp.now(tz=tz)
+    begin = process_start_time
+    today = now.date() if now.time() < (datetime.combine(now.date(), begin) + timedelta(hours=1)).time() else now.date() + timedelta(days=1)
+    c = st.columns(2)
+    day = c[0].date_input('Коли плануєш завантажити', value=today, min_value=now.date(), max_value=now.date() + timedelta(days=9), key='advice_date',
+                          help='Це окрема дата: вона не змінює дату початку процесу вище.')
+    limit = float(c[1].number_input('Найдовше сушіння партії, год (припущення)', min_value=6.0, max_value=120.0, value=36.0, step=2.0, key='load_limit_h',
+                                    help='Якщо партія сохне довше, вона може зіпсуватися. Межу треба підтвердити дослідом або джерелом.'))
+    first = max(pd.Timestamp(datetime.combine(day, begin), tz=tz), now.ceil(f"{b['step_min']}min"))
+    key = (finger, str(day), limit)
+    if st.button('Отримати прогноз і пораду', type='primary', key='advice_btn'):
+        try:
+            with st.spinner('Прогноз погоди й розрахунок партій…'):
+                table, sun, info = advice_make(b, d, fetch_open_meteo_forecast(latitude, longitude, str(tz)), first, latitude, longitude, day_start_time, day_end_time,
+                                               reload_hours, loads_count, night, clock, limit, now)
+            st.session_state.update({'advice_table': table, 'advice_sun': sun, 'advice_info': dict(info, key=key, made=now.strftime('%d.%m %H:%M'))})
+        except RuntimeError as exc:
+            for k in ('advice_table', 'advice_sun', 'advice_info'):
+                st.session_state.pop(k, None)
+            st.error(str(exc))
+    info = st.session_state.get('advice_info')
+    if not info:
+        return
+    if info['key'] != key:
+        st.caption('Дату або межу змінено: онови пораду кнопкою вище.')
+        return
+    later = f" Наступна нагода за прогнозом — {info['later']}." if info['later'] else f" До {info['checked']} включно доброго дня за прогнозом немає."
+    if info['now'] >= info['loads']:
+        st.success(f"Завантажуй {info['first']}. За прогнозом висохнуть усі партії ({info['loads']}), остання — {info['ready']}.")
+    elif info['now']:
+        st.warning(f"Завантажуй лише {'першу партію' if info['now'] == 1 else 'перші ' + str(info['now']) + ' партії'}, готово {info['ready']}. Наступну не завантажуй: "
+                   + ('прогнозу на неї не вистачає.' if info['unknown'] else f"вона сохла б довше за {info['limit_h']:.0f} год.{later}"))
+    elif info['unknown']:
+        st.warning('Прогнозу не вистачає, щоб оцінити цю партію. Обери ближчу дату.')
+    else:
+        st.error(f"Не завантажуй {info['first']}: партія сохла б довше за {info['limit_h']:.0f} год.{later}")
+    if info['far']:
+        st.caption('До цієї дати понад добу, тому порада орієнтовна: перевір ще раз напередодні або вранці.')
+    st.dataframe(st.session_state['advice_table'].round(1), hide_index=True)
+    st.caption('Сонце за 2 доби — від моменту завантаження до кінця наступної доби, на площину колектора.')
+    st.dataframe(st.session_state['advice_sun'].round(1).set_index('Доба').T)
+    st.caption(f"Прогноз отримано {info['made']}. Перед кожною наступною партією онови пораду. Ріж яблука лише після дозволу. " if MAT['key'] == 'apple' else
+               f"Прогноз отримано {info['made']}. Перед кожною наступною партією онови пораду.")
+    st.caption('Погода: [Open-Meteo](https://open-meteo.com/), CC BY 4.0, безкоштовно для некомерційного використання.')
+
+
+def season_ui(b, d, night, clock, finger) -> None:
+    """Вкладка 34: скільки партій висохло б за той самий період у минулі роки."""
+    st.markdown('#### Перевірка за минулі роки')
+    st.caption('Для кожного року програма бере погоду NASA POWER і щоразу вирішує за правилом 38.7, завантажувати партію чи чекати до наступного ранку. '
+               'Погоду вважаємо відомою наперед, тому справжній результат буде трохи гіршим.')
+    c = st.columns(3)
+    since = c[0].date_input('Період з (рік не враховується)', value=date(2025, 8, 1), key='season_since')
+    until = c[1].date_input('Період до', value=date(2025, 9, 30), key='season_until')
+    years = int(c[2].number_input('Кількість років', min_value=1, max_value=20, value=10, step=1, key='season_years'))
+    limit = float(st.session_state.get('load_limit_h', 36.0))
+    key = (finger, since.strftime('%m-%d'), until.strftime('%m-%d'), years, limit)
+    if st.button('Перевірити за минулі роки', key='season_btn'):
+        bar = st.progress(0.0, 'Погода NASA POWER…')
+        table, loads, skipped = season_check(b, d, since, until, process_start_time, years, latitude, longitude, day_start_time, day_end_time, reload_hours, night, clock, limit,
+                                             lambda x, text: bar.progress(min(1.0, x), text))
+        bar.empty()
+        for k in ('season_table', 'season_loads', 'season_info'):
+            st.session_state.pop(k, None)
+        if len(table):
+            st.session_state.update({'season_table': table, 'season_loads': loads, 'season_info': dict(key=key, skipped=skipped, limit_h=limit)})
+        else:
+            st.error('NASA POWER не повернув даних за цей період. Спробуй пізніше або обери інші дати.')
+    info = st.session_state.get('season_info')
+    if not info:
+        return
+    if info['key'] != key:
+        st.caption('Умови змінено: повтори перевірку кнопкою вище.')
+        return
+    t = st.session_state['season_table']
+    late, total = int(t.iloc[:, 7].sum()), int(t['Без правила: завантажено'].sum())
+    worst = t.loc[t['Партій висушено'].idxmin()]
+    c = st.columns(3)
+    c[0].metric('Партій за період, у середньому', f"{t['Партій висушено'].mean():.1f}")
+    c[1].metric('Найгірший рік', f"{int(worst['Рік'])}: {int(worst['Партій висушено'])}")
+    c[2].metric(f"Без правила: довше за {info['limit_h']:.0f} год", f'{late} з {total}')
+    st.markdown('**Графік Ц.6 — кількість партій, висушених за період**')
+    st.altair_chart(season_chart(t))
+    st.dataframe(t.round(1), hide_index=True)
+    if info['skipped']:
+        st.caption('Немає повних даних за роки: ' + ', '.join(map(str, info['skipped'])) + '.')
+    c = st.columns(2)
+    with c[0]:
+        stage30_csv('CSV: минулі роки', t, 'season_years.csv')
+    with c[1]:
+        stage30_csv('CSV: усі партії', st.session_state['season_loads'], 'season_loads.csv')
 
 
 def stage30_formulas_ui(stage: int) -> None:
@@ -18579,7 +18861,7 @@ with tab_heat_exchanger:
     if ready30:
         loads_key = finger30
         if st.session_state.get('loads_fingerprint') != loads_key:
-            for k in ('loads_time_table', 'loads_summary', 'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources'):
+            for k in ('loads_time_table', 'loads_summary', 'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources', 'advice_table', 'advice_sun', 'advice_info', 'season_table', 'season_loads', 'season_info'):
                 st.session_state.pop(k, None)
             try:
                 with st.spinner('Розрахунок часу на всі завантаження…'):
@@ -18591,6 +18873,8 @@ with tab_heat_exchanger:
                 st.error(f'Час на всі завантаження не пораховано: {exc_l}')
     with loads_slot:
         loads_ui()
+    with advice_slot:
+        advice_ui(base30, st.session_state['stage39_design'] if ready30 else None, night30, night_dry30, finger30 if ready30 else None)
     if ready30:
         d30, s38, p38 = st.session_state['stage39_design'], st.session_state['stage38_summary'], st.session_state['stage38_profile']
         if mode30.startswith('Підібрати') and (abs(d30['v'] - base30['v']) > 1e-6 or abs(d30['area'] - float(base30['col']['gross_area_m2'])) > 1e-6):
@@ -18914,3 +19198,4 @@ with tab_cycle:
             with c[2]:
                 stage30_csv('CSV: часовий ряд', prof47, 'cycle_profile.csv')
             stage30_csv('CSV: частки джерел енергії за цикл', src47, 'cycle_energy_sources.csv')
+        season_ui(base30, d30, night30, night_dry30, finger30)
