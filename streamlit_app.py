@@ -473,6 +473,39 @@ def build_process_timeline(
     return timeline
 
 
+LOADS_MAX_DAYS = 14
+
+
+def process_batch_estimate_h(product, velocity: float, thickness_m: float) -> float:
+    """Попередня оцінка часу сушіння однієї партії за кінетикою тонкого шару, год. Лише для вибору довжини ряду погоди."""
+    import math
+    t = float(product['target_drying_temp_c'])
+    w0, w1 = float(product['initial_moisture_pct']) / 100, float(product['final_moisture_pct']) / 100
+    x0, xt = w0 / (1 - w0), w1 / (1 - w1)
+    xeq = float(equilibrium_moisture_oswin_scalar(t, 20.0)[0])
+    if not xeq < xt < x0:
+        return 12.0
+    mr = (xt - xeq) / (x0 - xeq)
+    if MAT['key'] == 'apple':
+        m = dict(MAT, slice_mm=1000.0 * thickness_m)
+        tau, n = apple_tau_n(t, 20.0, velocity, m)
+        return tau * apple_u(mr, n, m['beta']) / 60.0
+    k = float(page_k_scalar_wheat_pionier(t, 20.0, velocity)[0])
+    return (-math.log(mr) / k) ** (1 / 0.784) / 60.0 if k > 0 else 12.0
+
+
+def process_auto_hours(start_local: datetime, step_minutes: int, day_start: time, day_end: time, need_h: float) -> float:
+    """Довжина ряду для однієї партії: до кінця денного режиму тієї доби, коли партія встигає висохнути; не менше ніж одна ніч і наступний день."""
+    active, night, was_day = 0.0, False, False
+    for i in range(LOADS_MAX_DAYS * 1440 // step_minutes):
+        day = is_day_mode(pd.Timestamp(start_local + timedelta(minutes=i * step_minutes)), day_start, day_end)
+        if was_day and not day and night and active >= need_h:
+            return i * step_minutes / 60
+        active += step_minutes / 60 if day else 0.0
+        night, was_day = night or not day, day
+    return 36.0
+
+
 def summarize_process_timeline(
     timeline: pd.DataFrame,
     step_minutes: int,
@@ -8633,7 +8666,7 @@ STAGE30_PARAMS = {
     'bat_autonomy': (34, 'Автономна робота вентилятора й насосів, год', 4.0, 0.0, 48.0, 0.5, 'Припущення; визначає ємність АКБ.'),
     'bat_soc0': (34, 'SOC АКБ на початку ряду, %', 50.0, 0.0, 100.0, 5.0, 'Припущення для початку попереднього заряду.'),
     'ten_lead': (35, 'Випередження підігріву ТЕН, год', 6.0, 0.0, 24.0, 1.0, 'За скільки годин до сушіння дозволено ТЕН.'),
-    'ten_soc': (35, 'Мінімальний SOC АКБ для ТЕН, %', 60.0, 0.0, 100.0, 5.0, 'Нижче цієї межі заряд АКБ бережеться для вентилятора.'),
+    'ten_soc': (35, 'Мінімальний SOC АКБ для ТЕН, %', 60.0, 0.0, 100.0, 5.0, 'Нижче цієї межі ФЕМ спершу заряджають АКБ, а ТЕН вимкнено.'),
     'full_hyst': (35, 'Повторний пуск колектора після заповнення бака, К нижче Tmax', 3.0, 0.5, 20.0, 0.5, 'Припущення; зменшує роботу насоса, коли бак повний.'),
     'heat_cover': (39, 'Найменше покриття теплової потреби під час підбору бака, %', 99.9, 80.0, 99.9, 0.1, 'Нижче 99,9 % бак менший: паузи не дозволено, але повітря часом на кілька градусів холодніше за задане.'),
     'ten_cover': (39, 'Частка теплоти партії, яку має дати ТЕН за час випередження, –', 1.0, 0.0, 1.0, 0.1, 'Визначає лише потужність ТЕН; енергію обмежують ФЕМ та АКБ.'),
@@ -9032,14 +9065,15 @@ NIGHT_MODES = ('Без дії', 'Провітрювання', 'Підігрів'
 
 
 def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання', allow_night_drying=False, max_substep_s=120.0,
-                           exergy=False, reload_h=None) -> tuple[pd.DataFrame, dict]:
+                           exergy=False, reload_h=None, loads=None) -> tuple[pd.DataFrame, dict]:
     """
     Етапи 35–38. Єдина часова модель: колектор, бак із PCM, ТЕН, HX, рекуператор, зерно по зонах,
     огородження, ФЕМ, АКБ та автоматичне керування. На кожному підкроці стан повітря після
     рекуператора, HX, зерна та стінки узгоджується ітераційно (етап 37).
 
     Режим бака визначає програма за чистим тепловим потоком, а не ручні клапани.
-    reload_h — тривалість перезавантаження; якщо задано, партії йдуть одна за одною (дводенний цикл).
+    reload_h — тривалість перезавантаження; якщо задано, партії йдуть одна за одною (цикл завантажень).
+    loads — після якого завантаження закінчити розрахунок; None — рахувати весь ряд погоди.
     """
     import math
     if night not in NIGHT_MODES:
@@ -9121,6 +9155,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
     u0, hg0, uw0, eb0 = u_tank(), h_grain(), u_wall(), e_b
     rows = []
     batches, reload_left, first_i, swap_h, swap_w, wait_cold, wait_el = [], 0.0, None, 0.0, 0.0, 0.0, 0.0
+    all_dry = False
     amb_start = abs(b['tg0'] - b['ta'][n0]) < 0.05
     use_keys = ('use_col', 'use_water', 'use_pcm', 'use_ten', 'use_pv', 'use_bat')
     rv = 0.4615
@@ -9296,6 +9331,8 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                         batches.append({'batch': len(batches) + 1, 'start': first_i, 'end': b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1)),
                                         'drying_h': dry_h - first_h, 'moisture_wb_pct': 100 * sum(x) / nz / (1 + sum(x) / nz), 'grain_temp_c': sum(tg) / nz,
                                         'spread_wb_pct': 100 * x[-1] / (1 + x[-1]) - 100 * x[0] / (1 + x[0])})
+                        all_dry = loads is not None and len(batches) >= loads
+                    if reload_h is not None and sum(x) / nz <= xt + 1e-9 and not all_dry:
                         h_old, x_old = h_grain(), sum(x) / nz
                         x, tg = [x0] * nz, [ta if amb_start else b['tg0']] * nz
                         swap_h, swap_w = swap_h + h_grain() - h_old, swap_w + md * (x0 - x_old)
@@ -9396,9 +9433,8 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
             q_ten = 0.0
             todo = sum(x) / nz > xt + 1e-9
             if d['ten_kw'] > 0 and todo and soon and tw < tdry + float(cfg['hx_design_approach_k']):
-                own = pv_kw - load
-                if cap_b > 0 and 100 * e_b / cap_b > p['ten_soc']:
-                    own = left
+                # Нижче межі заряду ФЕМ спершу заряджають АКБ: без цього ТЕН забирає енергію, потрібну вночі.
+                own = left if cap_b > 0 and 100 * e_b / cap_b > p['ten_soc'] else pv_kw - load if cap_b <= 0 else 0.0
                 q_ten = min(d['ten_kw'], max(0.0, own), max(0.0, cw * (tmax_t - tw) / dt))
                 load += q_ten
             t0k, twk = ta + 273.15, tw + 273.15
@@ -9499,7 +9535,9 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
             'battery_soc_pct': 100 * e_b / cap_b if cap_b > 0 else 0.0})
         if reload_h is not None:
             rows[-1].update({'batch': 0 if pre else batch0, 'day_mode': bool(b['day'][i]), 'reload_h_left': reload_left, 'dry_share': r['dry'] / ns}, **{k_ + '_kwh': E[k_] - v_ for k_, v_ in zip(use_keys, use0)})
-    prof = pd.DataFrame(rows, index=pd.DatetimeIndex(b['index'], name='time_local'))
+        if all_dry:
+            break
+    prof = pd.DataFrame(rows, index=pd.DatetimeIndex(b['index'][:len(rows)], name='time_local'))
     wb = [100 * xx / (1 + xx) for xx in x]
     dur = prof[prof['fan_on']]
     spread = float((dur['moisture_last_wb_pct'] - dur['moisture_first_wb_pct']).iloc[-1]) if len(dur) else float('nan')
@@ -9520,7 +9558,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
         water_temp_start_c=start_tw, tank_energy_start_kwh=start_u, tank_soc_start_pct=100 * min(1.0, max(0.0, start_u / e_nom)) if e_nom > 0 else 0.0,
         battery_soc_start_pct=start_soc, final_water_c=tw, tank_capacity_kwh=e_nom, tank_change_kwh=u_tank() - u0, battery_change_kwh=e_b - eb0,
         min_battery_soc_pct=float(prof['battery_soc_pct'].min()), residual_tank_kwh=res_tank, residual_chamber_kwh=res_ch,
-        residual_wall_kwh=res_wall, residual_electric_kwh=res_el, residual_water_kg=res_water, substep_s=dt)
+        residual_wall_kwh=res_wall, residual_electric_kwh=res_el, residual_water_kg=res_water, substep_s=dt, all_loads_dry=all_dry)
     if reload_h is not None:
         s.update(batches=pd.DataFrame(batches, columns=['batch', 'start', 'end', 'drying_h', 'moisture_wb_pct', 'grain_temp_c', 'spread_wb_pct']), wait_cold_h=wait_cold, wait_power_h=wait_el)
     return prof, s
@@ -9528,7 +9566,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
 
 # ---- Етап 39: автоматичний підбір ----------------------------------------------
 STAGE39_TANKS_L = (30, 50, 80, 100, 120, 150, 200, 250, 300, 400, 500, 750, 1000, 1500, 2000)
-STAGE39_HEATERS_KW = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0)
+STAGE39_HEATERS_KW = (0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.5, 6.0)
 
 
 STAGE39_CAPACITIES_KWH = (0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.5, 8.0, 10.0, 13.0, 16.0, 20.0, 26.0, 33.0, 40.0)
@@ -9567,8 +9605,8 @@ def stage39_size_tank(b, share, substep=300.0, night='Провітрювання
     return None
 
 
-def stage39_complete_design(b, d, substep=120.0, night='Провітрювання', allow_night_drying=False):
-    """Додає ФЕМ, АКБ і ТЕН до теплового проєкту та повторює повний розрахунок."""
+def stage39_complete_design(b, d, substep=120.0, night='Провітрювання', allow_night_drying=False, cycle=None):
+    """Додає ФЕМ, АКБ і ТЕН до теплового проєкту та повторює повний розрахунок. cycle = (погода, перезавантаження, кількість завантажень)."""
     p = b['params']
     free = dict(d, pv_kwp=1000.0, bat_kwh=1000.0, ten_kw=0.0)
     prof, s0 = simulate_dryer_stage38(b, free, night=night, allow_night_drying=allow_night_drying, max_substep_s=substep)
@@ -9580,30 +9618,28 @@ def stage39_complete_design(b, d, substep=120.0, night='Провітрюванн
     d = dict(d, pv_kwp=el['pv_kwp'], bat_kwh=el['bat_kwh'], electric=el, ten_need_kw=need)
     d['ten_kw'] = stage39_heater(b, d)
     if night == NIGHT_AUTONOMOUS:
-        d = stage39_autonomous(b, d, night, allow_night_drying)
+        d = stage39_autonomous(b, d, night, allow_night_drying, cycle)
     return d
 
 
 def stage39_heater(b, d) -> float:
-    """ТЕН: не більший, ніж потрібно партії, і не більший, ніж здатні живити ФЕМ та АКБ (формули 39.2–39.3)."""
-    p = b['params']
-    peak = max(stage32_pv_specific_power(g, t, p) for g, t in zip(b['gpv'], b['ta'])) * d['pv_kwp']
-    supply = peak + p['bat_c'] * d['bat_kwh']
+    """ТЕН: не більший, ніж потрібно партії, і не більший за потужність ФЕМ (формули 39.2–39.3); АКБ береже енергію для ночі."""
+    supply = d['pv_kwp']
     want = next((x for x in STAGE39_HEATERS_KW if x >= d['ten_need_kw']), STAGE39_HEATERS_KW[-1])
     return min(want, max([x for x in STAGE39_HEATERS_KW if x <= supply + 1e-9] or [STAGE39_HEATERS_KW[0]]))
 
 
-def stage39_autonomous(b, d, night, allow_night_drying=False) -> dict:
-    """Автономність без мережі: найменші АКБ і ФЕМ, за яких навіть у похмурому сценарії вистачає електроенергії
-    на автоматику й нічний режим, а запас до точки роси не менший за заданий."""
-    p, f = b['params'], b['params']['cloud']
-    c = dict(b, g=[x * f for x in b['g']], gpv=[x * f for x in b['gpv']])
+def stage39_autonomous(b, d, night, allow_night_drying=False, cycle=None) -> dict:
+    """Автономність без мережі: найменші АКБ і ФЕМ, за яких до висихання всіх завантажень вистачає електроенергії
+    на автоматику й нічний режим, а запас до точки роси не менший за заданий, навіть за похмурої погоди."""
+    p = b['params']
+    more, reload_h, loads = cycle or ((lambda days: b), 0.5, 1)
 
     def trial(bat, n):
         q = dict(d, bat_kwh=bat, pv_kwp=n * p['pv_module_w'] / 1000)
         q['ten_kw'] = stage39_heater(b, q)
-        for bb in (c, b):
-            s = simulate_dryer_stage38(bb, q, night=night, allow_night_drying=allow_night_drying)[1]
+        for sun in sorted({p['cloud'], 0.5, 1.0}):
+            s = loads_run(more, q, reload_h, loads, night, allow_night_drying, sun)[2]
             if s['electric_unmet_kwh'] > 0.001 * s['energy']['load'] or s['condensate_kg'] > 1e-6 or not s['min_dew_margin_k'] >= b['dew_margin'] - 0.1:
                 return None
         return q
@@ -9660,7 +9696,7 @@ def stage39_equipment_table(b, d) -> pd.DataFrame:
         ('Насос контуру HX', 'Витрата', d['hyd_hx']['flow_l_h'], 'л/год', f"Напір {d['hyd_hx']['head_m']:.1f} м; труба DN ≥ {d['hyd_hx']['pipe_d_mm']:.0f} мм"),
         ('Фотоелектричні модулі (5)', 'Потужність', d['pv_kwp'] * 1000, 'Вт', f"{round(d['pv_kwp'] * 1000 / p['pv_module_w'])} шт. по {p['pv_module_w']:.0f} Вт; ≈ {d['pv_kwp'] / p['pv_eta']:.1f} м²"),
         ('Акумуляторна батарея (9)', 'Енергоємність', d['bat_kwh'], 'кВт·год', f"{d['bat_kwh'] * 1000 / p['bat_v']:.0f} А·год за {p['bat_v']:.0f} В"),
-        ('Трубчастий електронагрівник (10)', 'Потужність', d['ten_kw'] * 1000, 'Вт', f"Обмежено тим, що дають ФЕМ та АКБ; щоб гріти всю партію, треба {d['ten_need_kw'] * 1000:.0f} Вт"),
+        ('Трубчастий електронагрівник (10)', 'Потужність', d['ten_kw'] * 1000, 'Вт', f"Не більше за потужність ФЕМ; щоб гріти всю партію, треба {d['ten_need_kw'] * 1000:.0f} Вт"),
         ('Розподільча коробка (13)', 'Розрахунковий струм шини', i_max, 'А', f"За {p['bat_v']:.0f} В"),
     ]
     out = pd.DataFrame(rows, columns=['Елемент (позиція на фіг. 1)', 'Параметр', 'Значення', 'Одиниця', 'Примітка'])
@@ -9766,7 +9802,92 @@ def stage40_sources_chart(t: pd.DataFrame):
     return (bars + base.mark_text(dy=-10, fontSize=15, fontWeight='bold', color='#808080').encode(text='label:N')).properties(height=360)
 
 
-# ---- Дводенний цикл: партії одна за одною (доповнення до етапу 38) ---------------
+# ---- Час на задану кількість завантажень (доповнення до етапу 38) ---------------
+
+def cycle_extend_base(b, days, latitude, longitude, day_start, day_end) -> dict:
+    """Додає до ряду погоди наступні доби NASA POWER; самі дані етапів 8–25 не змінюються."""
+    step = pd.Timedelta(minutes=b['step_min'])
+    start = b['index'][-1] + step
+    end = start + pd.Timedelta(days=int(days))
+    idx = pd.date_range(start=start, end=end, freq=step, inclusive='left')
+    line = pd.DataFrame({'operating_mode': ['Денний режим' if is_day_mode(t, day_start, day_end) else 'Нічний режим' for t in idx],
+                         'elapsed_hours': (idx - b['index'][b['n0']]).total_seconds() / 3600.0}, index=idx)
+    hourly = fetch_nasa_power(float(latitude), float(longitude), start.isoformat(), end.isoformat(), str(start.tz))[0]
+    air = calculate_psychrometric_state(build_10min_weather(hourly, line))
+    col, p = b['col'], b['params']
+
+    def plane(tilt, azimuth):
+        return [float(x) for x in calculate_collector_plane_irradiance_stage25(
+            air, float(latitude), float(longitude), float(tilt), float(azimuth), float(col['ground_albedo']))['collector_poa_global_w_m2'].clip(lower=0)]
+
+    g = plane(col['tilt_deg'], col['azimuth_deg'])
+    gpv = g if abs(p['pv_tilt'] - float(col['tilt_deg'])) < 1e-9 and abs(p['pv_az'] - float(col['azimuth_deg'])) < 1e-9 else plane(p['pv_tilt'], p['pv_az'])
+    more = dict(index=list(idx), ta=[float(x) for x in air['T2M']], g=g, gpv=gpv, w=[float(x) for x in air['humidity_ratio_kg_kg']],
+                pk=[float(x) for x in air['PS']], ws=[float(x) for x in air['WS10M']], day=[m == 'Денний режим' for m in line['operating_mode']])
+    if any(x != x for k in ('ta', 'g', 'gpv', 'w', 'pk', 'ws') for x in more[k]):
+        raise RuntimeError('NASA POWER ще не має повних даних за наступні доби. Обери ранішу дату початку у вкладці 2.')
+    return dict(b, **{k: list(b[k]) + v for k, v in more.items()})
+
+
+def loads_weather(b, latitude, longitude, day_start, day_end):
+    """Повертає функцію: кількість додаткових діб → вихідні дані з довшим рядом погоди."""
+    cache = {0: b}
+
+    def more(days):
+        if days not in cache:
+            cache[days] = cycle_extend_base(b, days, latitude, longitude, day_start, day_end)
+        return cache[days]
+    return more
+
+
+def loads_run(more, d, reload_h, loads, night, clock, sun=1.0) -> tuple[dict, pd.DataFrame, dict]:
+    """Рахує, доки не висохнуть усі завантаження; ряд погоди подовжується, лише коли його не вистачає."""
+    out = None
+    for days in (0, 2, 5, LOADS_MAX_DAYS) if sun == 1.0 else (LOADS_MAX_DAYS, 5, 2, 0):
+        try:
+            c = more(days)
+        except RuntimeError:
+            if sun == 1.0:
+                break
+            continue
+        if sun != 1.0:
+            c = dict(c, g=[x * sun for x in c['g']], gpv=[x * sun for x in c['gpv']])
+        out = (c, *simulate_dryer_stage38(c, d, night=night, allow_night_drying=clock, reload_h=reload_h, loads=loads))
+        if out[2]['all_loads_dry'] or sun != 1.0:
+            break
+    return out
+
+
+def loads_hours(b, s) -> float:
+    """Формула 38.6: від початку процесу до кінця сушіння останнього завантаження, год."""
+    return (s['batches']['end'].iloc[-1] - b['index'][b['n0']]).total_seconds() / 3600 if s['all_loads_dry'] else float('nan')
+
+
+def loads_time(b, d, more, reload_h, loads, night, clock) -> tuple[pd.DataFrame, dict]:
+    """Час на всі завантаження за фактичної, вдвічі слабшої та похмурої погоди."""
+    cloud, rows, info = b['params']['cloud'], [], {}
+    for name, sun in [('Фактична погода', 1.0)] + [(f'{100 * f:.0f} % сонця', f) for f in sorted({0.5, cloud}, reverse=True) if f < 1.0]:
+        c, _, s = loads_run(more, d, reload_h, loads, night, clock, sun)
+        h, q = loads_hours(c, s), s['batches']
+        row = {'Погода': name, 'Час на всі завантаження, год': h, 'Готово': q['end'].iloc[-1].strftime('%d.%m %H:%M') if s['all_loads_dry'] else f'не висохло за {(len(c["index"]) - c["n0"]) * c["step_min"] / 1440:.1f} доби'}
+        for k in range(loads if loads <= 6 else 0):
+            row[f'Завантаження {k + 1}: готове'] = q['end'].iloc[k].strftime('%d.%m %H:%M') if k < len(q) else '—'
+        row.update({'Чисте сушіння, год': s['drying_hours'], 'Запас до точки роси, К': s['min_dew_margin_k'] if s['min_dew_margin_k'] < 99 else float('nan'), 'Конденсат, г': 1000 * s['condensate_kg'], 'Бракує електроенергії, кВт·год': s['electric_unmet_kwh']})
+        rows.append(row)
+        if sun == 1.0:
+            info = dict(loads=int(loads), reload_h=float(reload_h), hours=h, dry=bool(s['all_loads_dry']), ready=row['Готово'], drying_h=float(s['drying_hours']))
+        info['safe'] = info.get('safe', True) and s['condensate_kg'] <= 1e-6 and s['electric_unmet_kwh'] <= 0.001 * s['energy']['load']
+    return pd.DataFrame(rows), info
+
+
+def loads_add_summary(table, info) -> pd.DataFrame:
+    """Дописує час на всі завантаження у підсумок етапу 46."""
+    top = pd.DataFrame([('Завантаження', 'Кількість завантажень', str(info['loads'])),
+                        ('Завантаження', 'Час до висихання всіх завантажень, год', f"{info['hours']:.1f}" if info['dry'] else '—'), ('Завантаження', 'Готово', info['ready'])], columns=table.columns)
+    return pd.concat([top, table[table['Група'] != 'Завантаження']], ignore_index=True)
+
+
+# ---- Цикл завантажень: партії одна за одною (доповнення до етапу 38) ---------------
 def cycle_size_electric(load_kw, pv1_kw, dt_h, night_kwh, n0, p) -> dict:
     """
     АКБ покриває найбільше навантаження однієї ночі. ФЕМ за робочий період виробляють не менше, ніж споживає сушарка,
@@ -9790,46 +9911,48 @@ def cycle_size_electric(load_kw, pv1_kw, dt_h, night_kwh, n0, p) -> dict:
     return next(x for x in found if x['pv_kwp'] <= lim)
 
 
-def cycle_run(b, d, reload_h, around_clock=True, size_power=True, night='Провітрювання') -> tuple[dict, pd.DataFrame, dict]:
-    """Партії йдуть одна за одною. ФЕМ і АКБ за потреби підбираються за формулами етапу 34 під це навантаження."""
-    p = b['params']
+def cycle_run(more, d, reload_h, loads, around_clock=True, size_power=True, night='Провітрювання') -> tuple[dict, dict, pd.DataFrame, dict]:
+    """Завантаження йдуть одне за одним. ФЕМ і АКБ за потреби збільшуються за формулами етапу 34 під це навантаження."""
     if size_power:
-        load = simulate_dryer_stage38(b, dict(d, pv_kwp=1000.0, bat_kwh=1000.0, ten_kw=0.0), night=night, allow_night_drying=around_clock, reload_h=reload_h)[0]
-        pv1 = [stage32_pv_specific_power(g * p['design_sun'], t, p) for g, t in zip(b['gpv'], b['ta'])]
-        dark = pd.Series([not (x or i < b['n0']) for i, x in enumerate(b['day'])], index=load.index)
-        nights = (load['electric_load_kw'][dark] * b['step_min'] / 60).groupby((dark != dark.shift()).cumsum()[dark]).sum()
-        el = cycle_size_electric(load['electric_load_kw'].tolist(), pv1, b['step_min'] / 60, float(nights.max()) if len(nights) else 0.0, b['n0'], p)
-        d = dict(d, pv_kwp=el['pv_kwp'], bat_kwh=el['bat_kwh'], electric=el)
-        d['ten_kw'] = stage39_heater(b, d)
-    prof, s = simulate_dryer_stage38(b, d, night=night, allow_night_drying=around_clock, reload_h=reload_h)
+        c, load, _ = loads_run(more, dict(d, pv_kwp=1000.0, bat_kwh=1000.0, ten_kw=0.0), reload_h, loads, night, around_clock)
+        p, m, n0 = c['params'], len(load), c['n0']
+        pv1 = [stage32_pv_specific_power(g * p['design_sun'], t, p) for g, t in zip(c['gpv'][:m], c['ta'][:m])]
+        dark = pd.Series([not (x or i < n0) for i, x in enumerate(c['day'][:m])], index=load.index)
+        nights = (load['electric_load_kw'][dark] * c['step_min'] / 60).groupby((dark != dark.shift()).cumsum()[dark]).sum()
+        el = cycle_size_electric(load['electric_load_kw'].tolist(), pv1, c['step_min'] / 60, float(nights.max()) if len(nights) else 0.0, n0, p)
+        # Обладнання не може бути меншим за підібране на етапі 39.
+        d = dict(d, pv_kwp=max(d['pv_kwp'], el['pv_kwp']), bat_kwh=max(d['bat_kwh'], el['bat_kwh']), electric=el)
+        d['ten_kw'] = stage39_heater(c, d)
+    c, prof, s = loads_run(more, d, reload_h, loads, night, around_clock)
     if size_power:
         # ТЕН теж бере енергію з АКБ: якщо до ранку її бракує, ємність збільшуємо.
         for bat in (x for x in STAGE34_BATTERIES_KWH if x > d['bat_kwh']):
             if s['electric_unmet_kwh'] <= 0.001 * s['energy']['load']:
                 break
             d = dict(d, bat_kwh=bat)
-            d['ten_kw'] = stage39_heater(b, d)
-            prof, s = simulate_dryer_stage38(b, d, night=night, allow_night_drying=around_clock, reload_h=reload_h)
-    return d, prof, s
+            d['ten_kw'] = stage39_heater(c, d)
+            c, prof, s = loads_run(more, d, reload_h, loads, night, around_clock)
+    return d, c, prof, s
 
 
-def cycle_compare(b, d, reload_h, factors=(1, 2, 3), night='Провітрювання') -> tuple[pd.DataFrame, dict]:
+def cycle_compare(b, d, more, reload_h, loads, factors=(1, 2, 3), night='Провітрювання') -> tuple[pd.DataFrame, dict]:
     """Порівнює роботу лише вдень і цілодобову роботу з різним об’ємом бака."""
     h = b['step_min'] / 60
     plan = [('Лише вдень', d, False, night != NIGHT_AUTONOMOUS), ('Цілодобово, обладнання однієї партії', d, True, False)]
     for f in factors:
-        q = d if f == 1 else stage39_build_design(b, v=d['v'], tdry=d['tdry'], eps=d['eps'], area=d['area'], vw=d['vw'] * f, mpcm=d['mpcm'] * f, ten_kw=d['ten_kw'])
+        q = d if f == 1 else stage39_build_design(b, v=d['v'], tdry=d['tdry'], eps=d['eps'], area=d['area'], vw=d['vw'] * f, mpcm=d['mpcm'] * f, pv_kwp=d['pv_kwp'], bat_kwh=d['bat_kwh'], ten_kw=d['ten_kw'])
         q = dict(q, ten_need_kw=d['ten_need_kw'])
         plan.append((f"Цілодобово, бак {1000 * q['tank']['tank_internal_volume_m3']:.0f} л", q, True, True))
     rows, cases = [], {}
     for name, q, clock, power in plan:
-        q, prof, s = cycle_run(b, q, reload_h, clock, power, night)
+        q, c, prof, s = cycle_run(more, q, reload_h, loads, clock, power, night)
         w = prof[prof['phase'] == 'Робочий цикл']
         dark = w[~w['day_mode']]
         n = len(s['batches'])
-        rows.append({'Варіант': name, 'Партій висушено': n, 'Продукту, кг': n * b['mass'], 'Сушіння вдень, год': (s['drying_hours'] - dark_hours(prof, b, s)),
+        rows.append({'Варіант': name, 'Завантажень висушено': n, 'Продукту, кг': n * b['mass'], 'Час на всі завантаження, год': loads_hours(c, s),
+                     'Готово': s['batches']['end'].iloc[-1].strftime('%d.%m %H:%M') if s['all_loads_dry'] else 'не висохло', 'Сушіння вдень, год': (s['drying_hours'] - dark_hours(prof, b, s)),
                      'Сушіння вночі, год': dark_hours(prof, b, s), 'Пауза: холодний бак, год': s['wait_cold_h'], 'Пауза: бракує струму, год': s['wait_power_h'],
-                     'Теплота бака вночі, кВт·год': float(dark['tank_to_air_kw'].sum() * h), 'Найнижча T води, °C': float(w['water_temp_c'].min()), 'Вологість наприкінці ряду, %': float(w['moisture_wb_pct'].iloc[-1]),
+                     'Теплота бака вночі, кВт·год': float(dark['tank_to_air_kw'].sum() * h), 'Найнижча T води, °C': float(w['water_temp_c'].min()),
                      'Бак, л': 1000 * q['tank']['tank_internal_volume_m3'], 'ФЕМ, Вт': 1000 * q['pv_kwp'], 'АКБ, кВт·год': q['bat_kwh']})
         cases[name] = dict(design=q, profile=prof, summary=s)
     return pd.DataFrame(rows), cases
@@ -9857,7 +9980,7 @@ def cycle_batches(prof, s) -> pd.DataFrame:
 
 
 def cycle_charts(prof, d, b, s) -> dict:
-    """Графіки дводенного циклу; ніч затінено."""
+    """Графіки циклу завантажень; ніч затінено."""
     import altair as alt
     w = prof[prof['phase'] == 'Робочий цикл'].copy()
     w.index = w.index.tz_localize(None)
@@ -9874,8 +9997,9 @@ def cycle_charts(prof, d, b, s) -> dict:
     ends = s['batches'].copy()
     for c_ in ('start', 'end'):
         ends[c_] = pd.to_datetime(ends[c_]).dt.tz_localize(None)
-    f['batch'] = [1 + int((ends['end'] <= x).sum()) for x in f['t']]
-    turn = pd.concat([pd.DataFrame({'t': [w.index[0]] + list(ends['end']), 'batch': range(1, len(ends) + 2), 'moisture_wb_pct': wet}),
+    done = len(ends) if s['all_loads_dry'] else len(ends) + 1  # останнє завантаження вивантажено, нового немає
+    f['batch'] = [min(done, 1 + int((ends['end'] <= x).sum())) for x in f['t']]
+    turn = pd.concat([pd.DataFrame({'t': ([w.index[0]] + list(ends['end']))[:done], 'batch': range(1, done + 1), 'moisture_wb_pct': wet}),
                       pd.DataFrame({'t': ends['end'], 'batch': ends['batch'], 'moisture_wb_pct': ends['moisture_wb_pct']})])
     grain = pd.concat([f[['t', 'batch', 'moisture_wb_pct']], turn], ignore_index=True).sort_values(['batch', 't'])
     grain['batch'] = grain['batch'].astype(int)
@@ -9917,7 +10041,7 @@ def cycle_night_text(prof, s, b) -> str:
     w = prof[prof['phase'] == 'Робочий цикл']
     dark = ~w['day_mode'].astype(bool)
     if not dark.any():
-        return 'У розрахунковому ряді немає ночі: збільш тривалість процесу у вкладці 2.'
+        return 'Усі завантаження висохли за денний режим, тому ночі в циклі немає. Щоб побачити роботу вночі, збільш кількість завантажень у вкладці 2.'
     first = w[(dark != dark.shift()).cumsum() == (dark != dark.shift()).cumsum()[dark].iloc[0]]
     h = b['step_min'] / 60
     on = first[first['fan_on']]
@@ -10264,7 +10388,7 @@ EXPORT_STAGES = (
     ('Етап 20', 'construction_thermal_capacity_summary'), ('Етап 21', 'heat_loss_profile'), ('Етап 22', 'recuperation_profile'),
     ('Етап 23', 'heat_balance_profile'), ('Етап 24', 'stage24_corrected_heat_balance_profile'), ('Етап 25', 'stage25_collector_profile'),
     ('Етап 26', 'stage26_load_profile'), ('Етап 27', 'stage27_design_cfg'), ('Етап 28', 'stage28_sizing_table'), ('Етап 29', 'stage29_verified_profile'),
-    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Дводенний цикл', 'cycle_table'), ('Дводенний цикл: джерела енергії', 'cycle_sources'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
+    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Час на завантаження', 'loads_time_table'), ('Цикл завантажень', 'cycle_table'), ('Цикл завантажень: джерела енергії', 'cycle_sources'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
     ('Етап 41', 'stage41_table'), ('Етап 42: оптимізація', 'stage42_table'), ('Етап 42: невизначеність', 'stage42_mc_summary'),
     ('Етап 43', 'stage43_fits'), ('Етапи 44–45', 'stage45_metrics'), ('Етап 45: верифікація', 'stage45_verification'), ('Етап 46', 'stage46_summary_table'))
 
@@ -10415,13 +10539,14 @@ STAGE_FORMULAS = {
         ('38.1', 'баланс бака', 'ΔU_{бак}=E_{кол}+E_{ТЕН}−E_{HX}−E_{втр,бак}', '$U_{бак}$ — внутрішня енергія води й PCM.'),
         ('38.2', 'баланс камери', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}', '$H_{пов}$ — ентальпія потоку повітря з водяною парою.'),
         ('38.3', 'баланс шини постійного струму', 'E_{ФЕМ}+E_{дефіцит}=E_{нав}+E_{надл}+E_{втр,АКБ}+ΔE_{АКБ}', '$E_{надл}$ — невикористана енергія ФЕМ.'),
-        ('38.4', 'дводенний цикл: зміна партії', 'X_{ср}≤X_{к}  →  N=N+1,  X=X_{0},  T_{p}=T_{a}', '$N$ — кількість висушених партій. Нова партія починає сохнути після перезавантаження тривалістю $τ_{зав}$.'),
-        ('38.5', 'дводенний цикл: баланс камери зі зміною партій', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}+Σ(H_{нова}−H_{суха})', '$H_{нова}$, $H_{суха}$ — ентальпія завантаженого вологого та вивантаженого сухого продукту.')],
+        ('38.4', 'цикл завантажень: зміна партії', 'X_{ср}≤X_{к}  →  N=N+1,  X=X_{0},  T_{p}=T_{a}', '$N$ — кількість висушених партій. Нова партія починає сохнути після перезавантаження тривалістю $τ_{зав}$.'),
+        ('38.5', 'цикл завантажень: баланс камери зі зміною партій', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}+Σ(H_{нова}−H_{суха})', '$H_{нова}$, $H_{суха}$ — ентальпія завантаженого вологого та вивантаженого сухого продукту.'),
+        ('38.6', 'час на задану кількість завантажень', 'τ_{N}=t_{кін,N}−t_{поч}', '$t_{поч}$ — початок процесу; $t_{кін,N}$ — момент, коли $X_{ср}≤X_{к}$ для останнього завантаження $N$. До $τ_{N}$ входять сушіння, ночі, очікування теплоти й перезавантаження. Ряд погоди програма подовжує сама.')],
     39: [
         ('39.1', 'умова достатності бака', 'τ_{очік}=0  і  1−E_{HX}/E_{потр}≤δ', '$τ_{очік}$ — час, коли сушіння чекає на теплоту; $δ$ — допустима частка непокритої потреби. Береться найменша енергоємність, що виконує умову за розрахункової погоди.'),
         ('39.2', 'потужність ТЕН', 'P_{ТЕН}≥k_{ТЕН}E_{потр}/τ_{вип}', '$k_{ТЕН}$ — частка потреби партії; $τ_{вип}$ — випередження, год. Це верхня межа; остаточну потужність обмежує формула 39.3.'),
-        ('39.3', 'межа живлення ТЕН', 'P_{ТЕН}≤P_{ФЕМ,max}+C_{rate}E_{ном}', '$P_{ФЕМ,max}$ — найбільша потужність ФЕМ у ряді, кВт; $C_{rate}E_{ном}$ — допустима потужність розряду АКБ. Мережі немає.'),
-        ('39.4', 'умова автономності', 'E_{деф}≤0{,}001E_{ел},    m_{конд}=0,    ΔT_{конд}≥ΔT_{зад}−0{,}1', 'Для режиму «Підігрів і провітрювання» перевіряється за похмурої та фактичної погоди; беруться найменші АКБ і ФЕМ, що її виконують. $E_{деф}$ — нестача електроенергії, кВт·год.')],
+        ('39.3', 'межа живлення ТЕН', 'P_{ТЕН}≤P_{ФЕМ}', '$P_{ФЕМ}$ — номінальна потужність ФЕМ, кВт. Мережі немає, а АКБ береже енергію для вентилятора, автоматики й нічного режиму.'),
+        ('39.4', 'умова автономності', 'E_{деф}≤0{,}001E_{ел},    m_{конд}=0,    ΔT_{конд}≥ΔT_{зад}−0{,}1', 'Для режиму «Підігрів і провітрювання» перевіряється за похмурої та фактичної погоди; беруться найменші АКБ і ФЕМ, що її виконують для всіх завантажень. $E_{деф}$ — нестача електроенергії, кВт·год.')],
     40: [
         ('40.1', 'питомі витрати енергії', 'SEC=(E_{HX}+E_{ел})/Δm_{в}', 'кВт·год на 1 кг видаленої води; $E_{ел}$ — електроенергія вентилятора, насосів і контролера за весь ряд.'),
         ('40.2', 'питоме вологовидалення', 'SMER=Δm_{в}/(E_{HX}+E_{ел})', 'кг води на 1 кВт·год.'),
@@ -10561,7 +10686,7 @@ tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, t
         "31. Експеримент і валідація",
         "32. Підсумок",
         "33. Експорт усіх результатів",
-        "34. Дводенний цикл",
+        "34. Цикл завантажень",
     ]
 )
 
@@ -10580,7 +10705,7 @@ PRODUCT_WIDGET_DEFAULTS = {
 }
 PRODUCT_STATE_PREFIXES = ('stage14_', 'stage20_', 'stage25_', 'stage15_mass', 'stage19_', 'stage24_', 'stage26_', 'stage27_', 'stage28_', 'stage29_', 'stage3', 'stage4', 's30_share', 's42_',
                           'coupled_', 'product_heating', 'evaporation_', 'drying_performance', 'heat_balance', 'heat_loss', 'heat_mass', 'recuperation_',
-                          'air_heating', 'equilibrium_', 'required_moisture', 'cycle_', 'export_zip')
+                          'air_heating', 'equilibrium_', 'required_moisture', 'cycle_', 'loads_', 'export_zip')
 
 
 def product_changed():
@@ -10764,12 +10889,13 @@ with tab_process:
     st.subheader("Етапи 6–7. Тривалість процесу та денний/нічний режими")
 
     st.info(
-        "На цьому етапі задається розрахунковий горизонт моделі. "
-        "Це не означає, що цільова вологість обов'язково буде досягнута "
-        "саме за цей час — надалі це перевірятиме модель сушіння."
+        "Тривалість задавати не потрібно: програма сама рахує, скільки часу мине, "
+        "доки всі завантаження висохнуть до кінцевої вологості. "
+        "Задай лише початок, кількість завантажень і час на перезавантаження."
     )
+    loads_slot = st.container()
 
-    p1, p2, p3 = st.columns(3)
+    p1, p2, p3, p4 = st.columns(4)
 
     with p1:
         process_start_date = st.date_input(
@@ -10787,14 +10913,15 @@ with tab_process:
         )
 
     with p3:
-        process_duration_hours = st.number_input(
-            "Задана тривалість процесу, год",
-            min_value=1.0,
-            max_value=720.0,
-            value=36.0,
-            step=1.0,
-            key="process_duration_hours",
-        )
+        loads_count = int(st.number_input(
+            "Кількість завантажень", min_value=1, max_value=20, value=2, step=1, key="load_count",
+        ))
+
+    with p4:
+        reload_hours = float(st.number_input(
+            "Перезавантаження, год (припущення)", min_value=0.0, max_value=6.0, value=0.5, step=0.25, key="cycle_reload_h",
+            help="Вивантажити суху партію й завантажити свіжу.",
+        ))
 
     r1, r2, r3 = st.columns(3)
 
@@ -10821,6 +10948,14 @@ with tab_process:
             index=1,
             key="model_step_minutes",
         )
+
+    # Ряд погоди для етапів 3–33 охоплює одну партію, ніч і наступний день; далі його подовжує розрахунок завантажень.
+    process_duration_hours = process_auto_hours(
+        datetime.combine(process_start_date, process_start_time), int(model_step_minutes), day_start_time, day_end_time,
+        1.2 * process_batch_estimate_h(product, float(st.session_state.get("stage14_air_velocity_m_s", PRODUCT_WIDGET_DEFAULTS[MAT["key"]]["stage14_air_velocity_m_s"])),
+                                       float(st.session_state.get("layer_thickness_geometry_m", PRODUCT_WIDGET_DEFAULTS[MAT["key"]]["layer_thickness_geometry_m"]))),
+    )
+    st.session_state["process_duration_hours"] = process_duration_hours
 
     # Для попереднього відображення часовий пояс ще не потрібний.
     # Використовуємо UTC як технічний tz; у вкладці NASA часова шкала
@@ -10875,8 +11010,8 @@ with tab_process:
         {
             "Параметр": [
                 "Початок процесу",
-                "Завершення процесу",
-                "Задана тривалість",
+                "Кінець ряду погоди для однієї партії",
+                "Довжина цього ряду (обирає програма)",
                 "Початок денного режиму",
                 "Завершення денного режиму",
                 "Тривалість активного денного режиму",
@@ -11058,6 +11193,9 @@ with tab_weather:
     if "weather_model" in st.session_state:
         nasa_hourly = st.session_state["nasa_hourly"]
         weather_model = st.session_state["weather_model"]
+
+        if len(weather_model) != len(model_timeline):
+            st.warning("Програма змінила довжину ряду погоди. Натисни «Завантажити NASA POWER» ще раз і повтори етапи 20, 25–29.")
 
         st.success(
             st.session_state["nasa_status"]
@@ -18316,7 +18454,23 @@ with tab_storage_verification:
 STAGE30_RESULT_KEYS = ('stage30_fingerprint', 'stage30_base', 'stage39_design', 'stage38_profile', 'stage38_summary', 'stage36_night_table', 'stage39_equipment',
     'stage39_checks', 'stage39_reserve', 'stage40_table', 'stage40_sources', 'stage40_patent', 'stage41_table', 'stage41_overall', 'stage42_table', 'stage42_best', 'stage42_sensitivity',
     'stage42_mc_samples', 'stage42_mc_summary', 'stage45_verification', 'stage45_step', 'stage45_cross', 'stage46_summary_table',
-    'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources')
+    'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources', 'loads_fingerprint', 'loads_time_table', 'loads_summary')
+
+
+def loads_ui() -> None:
+    """Час на всі завантаження: вкладки 2 і 34."""
+    info = st.session_state.get('loads_summary')
+    if not info:
+        st.caption('Час до висихання з’явиться тут після розрахунку у вкладці 25.')
+        return
+    c = st.columns(3)
+    c[0].metric(f"Час до висихання, завантажень: {info['loads']}", f"{info['hours']:.1f} год" if info['dry'] else '—')
+    c[1].metric('Готово', info['ready'])
+    c[2].metric('З них чистого сушіння', f"{info['drying_h']:.1f} год")
+    st.dataframe(st.session_state['loads_time_table'].round({'Час на всі завантаження, год': 1, 'Чисте сушіння, год': 1}).round(2), hide_index=True)
+    if not info['safe']:
+        st.warning('За слабкого сонця бракує електроенергії або є конденсат: дивись останні стовпці таблиці. Щоб програма підібрала автономне обладнання, обери у вкладці 27 дію «Підігрів і провітрювання».'
+                   if st.session_state.get('s36_night') != NIGHT_AUTONOMOUS else 'За слабкого сонця бракує електроенергії або є конденсат: дивись останні стовпці таблиці.')
 
 
 def stage30_formulas_ui(stage: int) -> None:
@@ -18376,7 +18530,7 @@ with tab_heat_exchanger:
         st.info(str(exc30) if isinstance(exc30, ValueError) else f'Немає даних попередніх етапів: {exc30}')
     if base30 is not None:
         import hashlib
-        finger30 = hashlib.sha256(repr((sorted((k, repr(v)) for k, v in base30.items()), mode30, share30, night30, night_dry30, opt30)).encode()).hexdigest()
+        finger30 = hashlib.sha256(repr((sorted((k, repr(v)) for k, v in base30.items()), mode30, share30, night30, night_dry30, opt30, loads_count, reload_hours)).encode()).hexdigest()
         if st.session_state.get('stage30_fingerprint') != finger30:
             for k in STAGE30_RESULT_KEYS:
                 st.session_state.pop(k, None)
@@ -18398,7 +18552,8 @@ with tab_heat_exchanger:
                     if sized30 is None:
                         raise ValueError(f"За розрахункової погоди ({100 * params30['design_sun']:.0f} % випромінювання) бак не прогрівається для швидкості "
                                          f"{point30.get('v', base30['v']):.2f} м/с. Обери автоматичний підбір, меншу швидкість або більшу площу колектора.")
-                    design30 = stage39_complete_design(base30, sized30[0], night=night30, allow_night_drying=night_dry30)
+                    more30 = loads_weather(base30, latitude, longitude, day_start_time, day_end_time)
+                    design30 = stage39_complete_design(base30, sized30[0], night=night30, allow_night_drying=night_dry30, cycle=(more30, reload_hours, loads_count))
                     prof38, sum38 = simulate_dryer_stage38(base30, design30, night=night30, allow_night_drying=night_dry30, exergy=True)
                     rows36 = []
                     for mode36 in NIGHT_MODES:
@@ -18421,6 +18576,21 @@ with tab_heat_exchanger:
                 for k in ('stage39_design', 'stage38_profile', 'stage38_summary'):
                     st.session_state.pop(k, None)
     ready30 = base30 is not None and 'stage38_summary' in st.session_state
+    if ready30:
+        loads_key = finger30
+        if st.session_state.get('loads_fingerprint') != loads_key:
+            for k in ('loads_time_table', 'loads_summary', 'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload', 'cycle_sources'):
+                st.session_state.pop(k, None)
+            try:
+                with st.spinner('Розрахунок часу на всі завантаження…'):
+                    more30 = loads_weather(base30, latitude, longitude, day_start_time, day_end_time)
+                    table_l, info_l = loads_time(base30, st.session_state['stage39_design'], more30, reload_hours, loads_count, night30, night_dry30)
+                    st.session_state.update({'loads_time_table': table_l, 'loads_summary': info_l, 'loads_fingerprint': loads_key,
+                                             'stage46_summary_table': loads_add_summary(st.session_state['stage46_summary_table'], info_l)})
+            except (RuntimeError, ValueError) as exc_l:
+                st.error(f'Час на всі завантаження не пораховано: {exc_l}')
+    with loads_slot:
+        loads_ui()
     if ready30:
         d30, s38, p38 = st.session_state['stage39_design'], st.session_state['stage38_summary'], st.session_state['stage38_profile']
         if mode30.startswith('Підібрати') and (abs(d30['v'] - base30['v']) > 1e-6 or abs(d30['area'] - float(base30['col']['gross_area_m2'])) > 1e-6):
@@ -18538,7 +18708,7 @@ with tab_equipment:
             st.warning('Навіть за ФЕМ 20 кВт ТЕН не забезпечує партію в похмурому сценарії.')
         if night30 == NIGHT_AUTONOMOUS:
             if d30.get('autonomous'):
-                st.success(f"Сушарка автономна: АКБ {d30['bat_kwh']:g} кВт·год і ФЕМ {1000 * d30['pv_kwp']:.0f} Вт вистачає на автоматику й нічний режим навіть у похмуру погоду ({100 * params30['cloud']:.0f} % випромінювання), камера лишається вище точки роси.")
+                st.success(f"Сушарка автономна: АКБ {d30['bat_kwh']:g} кВт·год і ФЕМ {1000 * d30['pv_kwp']:.0f} Вт вистачає на автоматику й нічний режим навіть у похмуру погоду ({100 * params30['cloud']:.0f} % випромінювання), камера лишається вище точки роси протягом усього розрахунку (завантажень: {loads_count}).")
             else:
                 st.warning('Автономність у похмуру погоду не досягнуто навіть за АКБ 5 кВт·год і ФЕМ 1 кВт: зміни нічний режим або його припущення (етап 36).')
         st.caption('ТЕН живиться лише від ФЕМ та АКБ. Останній рядок показує, яка потужність ФЕМ потрібна, щоб висушити партію без пауз за похмурої погоди.')
@@ -18694,21 +18864,21 @@ with tab_export:
         st.download_button('Завантажити Solar_Dryer_All_Results.zip', data=st.session_state['export_zip_bytes'], file_name='Solar_Dryer_All_Results.zip', mime='application/zip', key='export_download')
 
 with tab_cycle:
-    st.subheader('Дводенний цикл: як сушарка працює вдень і вночі')
-    st.caption(('Одна партія сохне лише кілька годин, тому на дві доби процес розтягують кількістю зерна: суху партію вивантажують, вологу завантажують. '
-                if MAT['key'] == 'wheat' else 'Скибки яблук сохнуть довше за світловий день, тому партія переходить у ніч. Суху партію вивантажують, свіжу завантажують. ')
-              +               'Удень колектор сушить і гріє бак, уночі теплоту дає бак.')
+    st.subheader('Цикл завантажень: як сушарка працює вдень і вночі')
+    st.caption('Суху партію вивантажують, свіжу завантажують, доки не висохне задана у вкладці 2 кількість завантажень. Удень колектор сушить і гріє бак, уночі теплоту дає бак.')
     if not ready30:
         st.info('Спершу має бути виконано розрахунок у вкладці 25.')
     else:
-        reload47 = st.number_input('Перезавантаження між партіями, год (припущення)', min_value=0.0, max_value=6.0, value=0.5, step=0.25, key='cycle_reload_h')
-        if st.button('Розрахувати дводенний цикл', type='primary', key='cycle_run_btn'):
-            with st.spinner('Розрахунок п’яти варіантів…'):
-                table47, cases47 = cycle_compare(base30, d30, reload47, night=night30)
-                st.session_state.update({'cycle_table': table47, 'cycle_cases': cases47, 'cycle_reload': {'hours': reload47}})
+        loads_ui()
+        if st.button('Розрахувати цикл і порівняти варіанти', type='primary', key='cycle_run_btn'):
+            try:
+                with st.spinner('Розрахунок п’яти варіантів…'):
+                    more47 = loads_weather(base30, latitude, longitude, day_start_time, day_end_time)
+                    table47, cases47 = cycle_compare(base30, d30, more47, reload_hours, loads_count, night=night30)
+                    st.session_state.update({'cycle_table': table47, 'cycle_cases': cases47, 'cycle_reload': {'hours': reload_hours}})
+            except RuntimeError as exc47:
+                st.error(str(exc47))
         if 'cycle_table' in st.session_state:
-            if abs(st.session_state['cycle_reload']['hours'] - reload47) > 1e-9:
-                st.warning('Тривалість перезавантаження змінено. Натисни кнопку ще раз.')
             st.dataframe(st.session_state['cycle_table'].round(1), hide_index=True)
             names47 = list(st.session_state['cycle_cases'])
             pick47 = st.selectbox('Показати варіант', names47, index=0 if night30 == NIGHT_AUTONOMOUS else min(3, len(names47) - 1), key='cycle_pick')
@@ -18733,9 +18903,9 @@ with tab_cycle:
             st.markdown('**Партії**')
             st.dataframe(batch47.round(2), hide_index=True)
             st.caption('АКБ покриває одну ніч, а ФЕМ виробляють не менше, ніж споживає сушарка, за розрахункової погоди етапу 39; решту пораховано за фактичною. Новий продукт має зовнішню температуру. '
-                       'Незавершену наприкінці ряду партію до висушених не зараховано. '
+                       'Розрахунок закінчується, коли висохло останнє завантаження. '
                        f"{'RH повітря поза межами формули Page (20–60 %)' if MAT['key'] == 'wheat' else 'Умови поза областю дослідів Midilli'} — {sum47['page_extrapolation_pct']:.0f} % часу сушіння. "
-                       'Щоб побачити й другу ніч, задай у вкладці 2 тривалість 48 год і повтори етапи 26–28.')
+                       'Кількість завантажень змінюють у вкладці 2.')
             c = st.columns(3)
             with c[0]:
                 stage30_csv('CSV: порівняння варіантів', st.session_state['cycle_table'], 'cycle_compare.csv')
