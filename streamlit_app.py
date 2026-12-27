@@ -41,6 +41,141 @@ METEO_COLUMNS = [
     "PS",
 ]
 
+# ---- Матеріали: у кожного продукту своя кінетика, ізотерма й властивості ----
+MATERIALS = {
+    'wheat': dict(key='wheat', model='Page', t=(10.0, 50.0), rh=(20.0, 60.0), v=(0.15, 1.00), rh_text='20–60 %',
+                  osw=(0.129, -6.460e-4, 2.944), osw_t=(10.0, 50.0), osw_rh=(5.7, 86.8), x_max=0.297, cp=1.550, spread=2.0,
+                  de=0.00449, rho=1351.4),
+    'apple': dict(key='apple', model='Midilli', t=(40.0, 80.0), rh=(0.0, 40.0), v=(0.50, 2.00), rh_text='до 40 %',
+                  osw=(0.1928, -1.920e-3, 1.397), osw_t=(40.0, 70.0), osw_rh=(5.3, 89.1), x_max=6.4, cp=1.62, spread=7.0,
+                  rho=840.0, slice_d=0.06, slice_mm=5.0, slice_range=(2.0, 6.0),
+                  tau0=148.5, ea=26.26, v_exp=0.091, l_exp=1.054, n0=1.023, n_l=0.122, n_t=0.0489, beta=0.00205,
+                  rh0=20.0, rh_exp=0.53),
+}
+# Streamlit виконує скрипт кожного сеансу у власному просторі імен, тому ця змінна не спільна для користувачів.
+MAT = dict(MATERIALS['wheat'])
+
+
+def material_key(product) -> str:
+    """Визначає набір формул за рядком довідника."""
+    text = f"{product.get('product_id', '')} {product.get('product_name_uk', '')}".lower()
+    return 'apple' if ('ябл' in text or 'apple' in text) else 'wheat'
+
+
+# Дані яблук, уточнені за статтями. Діють, доки в Google Sheets рядок не має статусу «перевірено».
+APPLE_REFERENCE = {
+    'product_form': 'скибки завтовшки 5 мм', 'final_moisture_pct': 12.0,
+    'target_drying_temp_c': 45.0, 'working_temp_min_c': 40.0, 'working_temp_max_c': 60.0, 'max_product_temp_c': 60.0,
+    'recommended_air_velocity_m_s': 0.15, 'layer_thickness_m': 0.005, 'specific_heat_dry_kj_kg_k': 1.62,
+    'data_status': 'за літературою', 'source_title': 'Meisami-asl, Rafiee et al. (2009), CIGR Ejournal XI, 1185; Toujani et al. (2012), J. Food Sci. Eng. 2, 314–325',
+    'source_url': 'https://cigrjournal.org',
+    'notes': 'Кінетика — сорт Golab, ізотерма — Golden Delicious. Для свого сорту потрібен контрольний дослід.',
+}
+
+
+def apply_product_reference(df: pd.DataFrame) -> pd.DataFrame:
+    """Замінює попередні дані яблук літературними; перевірені користувачем рядки не змінює."""
+    result = df.copy()
+    for i, row in result.iterrows():
+        if material_key(row) != 'apple' or str(row['data_status']).strip().lower() in {'перевірено', 'verified'}:
+            continue
+        for name, value in APPLE_REFERENCE.items():
+            if name not in result.columns:
+                result[name] = None
+            if isinstance(value, str) or result[name].dtype == object:
+                result[name] = result[name].astype(object)
+            else:
+                result[name] = result[name].astype(float)
+            result.at[i, name] = value
+    return result
+
+
+def apple_tau_n(t_c, rh_pct, v, mat=None):
+    """Формули 12.3я–12.4я: характерний час τ, хв, і показник n."""
+    import math
+    m = mat or MAT
+    length = m['slice_mm'] / 5.0
+    tau = (m['tau0'] * math.exp(m['ea'] / 8.314e-3 * (1.0 / (t_c + 273.15) - 1.0 / 323.15)) * v ** (-m['v_exp'])
+           * length ** m['l_exp'] * max(1.0, rh_pct / m['rh0']) ** m['rh_exp'])
+    n = m['n0'] - m['n_l'] * math.log(length) + m['n_t'] * (t_c - 50.0) / 10.0
+    return tau, n
+
+
+def apple_mr(u, n, beta):
+    """Midilli et al. з a = 1: MR = exp(−uⁿ) − βu, u = t/τ."""
+    import math
+    return math.exp(-u ** n) - beta * u if u > 0 else 1.0
+
+
+def apple_u(mr, n, beta):
+    """Еквівалентний безрозмірний час, за якого крива Midilli дає задане MR."""
+    import math
+    if mr >= 1.0:
+        return 0.0
+    u = (-math.log(max(mr, 1e-9))) ** (1.0 / n)
+    lo, hi = 0.0, max(u, 1e-12)
+    for _ in range(60):
+        f = apple_mr(u, n, beta) - mr
+        if f > 0:
+            lo = u
+        else:
+            hi = u
+        slope = -n * u ** (n - 1.0) * math.exp(-u ** n) - beta
+        new = u - f / slope
+        new = new if lo < new < hi else 0.5 * (lo + hi)
+        if abs(new - u) <= 1e-12 * max(1.0, u):
+            return new
+        u = new
+    return u
+
+
+def apple_step(x, x0, xeq, t_c, rh_pct, v, dt_min, k_scale=1.0, mat=None):
+    """Вологовміст наприкінці кроку за моделлю Midilli з еквівалентним часом."""
+    m = mat or MAT
+    if x <= xeq + 1e-9:
+        return x
+    tau, n = apple_tau_n(t_c, rh_pct, v, m)
+    u = apple_u(min(1.0, (x - xeq) / (x0 - xeq)), n, m['beta'])
+    return xeq + (x0 - xeq) * max(0.0, apple_mr(u + dt_min * k_scale / tau, n, m['beta']))
+
+
+def apple_surface_m2(fresh_mass_kg, mat=None):
+    """Дві поверхні скибок, м²."""
+    m = mat or MAT
+    return 2.0 * fresh_mass_kg / (m['rho'] * m['slice_mm'] / 1000.0)
+
+
+def apple_heat_coefficient(v, t_c, mat=None):
+    """h плоскої скибки, Вт/(м²·К)."""
+    return flat_plate_h(v, (mat or MAT)['slice_d'], t_c)
+
+
+def apple_zone_evaporation(dm_kin, x, tg, t_air, w_air, pk, ua, mda, c0, dt):
+    """Випаровування за крок, кг: менше з кінетики та зовнішнього масообміну; T скибок — з неявного балансу."""
+    import math
+    cpz = 1.006 + 1.86 * w_air
+    kk = mda * cpz * (1 - math.exp(-ua / (mda * cpz)))
+
+    def evap(tp):
+        w_surf = moist_w(tp, 100.0 * min(0.999, oswin_water_activity(x, tp)), pk)
+        return min(dm_kin, max(0.0, ua / 1.006 * (w_surf - w_air)) * dt)
+
+    lo, hi = min(t_air, tg) - 40.0, max(t_air, tg)
+    for _ in range(28):
+        mid = 0.5 * (lo + hi)
+        if c0 / dt * (mid - tg) - kk * (t_air - mid) + evap(mid) / dt * (2501.0 - 2.326 * mid) > 0:
+            hi = mid
+        else:
+            lo = mid
+    return evap(0.5 * (lo + hi))
+
+
+def apple_in_domain(t_c, rh_pct, v, mat=None) -> bool:
+    m = mat or MAT
+    return (m['t'][0] - 1e-9 <= t_c <= m['t'][1] and rh_pct <= m['rh'][1] and m['v'][0] - 1e-9 <= v <= m['v'][1]
+            and m['slice_range'][0] - 1e-9 <= m['slice_mm'] <= m['slice_range'][1] + 1e-9)
+
+
 REQUIRED_PRODUCT_COLUMNS = {
     "product_id",
     "product_name_uk",
@@ -1066,6 +1201,36 @@ def modified_oswin_wheat_pionier(
     )
 
 
+def equilibrium_moisture_series(temperature_c, relative_humidity_pct) -> pd.DataFrame:
+    """Рівноважний вологовміст вибраного продукту за Modified Oswin."""
+    if MAT['key'] == 'wheat':
+        return modified_oswin_wheat_pionier(temperature_c=temperature_c, relative_humidity_pct=relative_humidity_pct)
+    t = pd.Series(temperature_c, dtype='float64')
+    rh = pd.Series(relative_humidity_pct, dtype='float64')
+    x = pd.Series([equilibrium_moisture_oswin_scalar(a, b)[0] for a, b in zip(t, rh)], index=t.index, dtype='float64')
+    return pd.DataFrame({'equilibrium_moisture_db_kg_kg': x, 'equilibrium_moisture_wb_pct': 100 * x / (1 + x), 'oswin_validity_ok': x.notna()}, index=t.index)
+
+
+def drying_rate_series(temperature_c, relative_humidity_pct, air_velocity_m_s: float) -> pd.DataFrame:
+    """Параметри кінетики вибраного продукту; для яблук k = τ⁻ⁿ."""
+    if MAT['key'] == 'wheat':
+        return page_k_wheat_pionier(temperature_c=temperature_c, relative_humidity_pct=relative_humidity_pct, air_velocity_m_s=air_velocity_m_s)
+    t = pd.Series(temperature_c, dtype='float64')
+    rh = pd.Series(relative_humidity_pct, dtype='float64')
+    rows = []
+    for a, b in zip(t, rh):
+        k, status = page_k_scalar_wheat_pionier(a, b, air_velocity_m_s)
+        ok = status in ('validated', 'rh_extrapolation')
+        tau, n = apple_tau_n(a, b, air_velocity_m_s) if ok else (float('nan'), float('nan'))
+        clip = min(b, MAT['rh'][1]) if ok else float('nan')
+        kc = 1.0 / apple_tau_n(a, clip, air_velocity_m_s)[0] ** n if ok else float('nan')
+        rows.append((k, n, 'extrapolated_rh' if status == 'rh_extrapolation' else status, status == 'validated', status == 'rh_extrapolation',
+                     clip, kc, (k - kc) / kc * 100 if ok else float('nan')))
+    out = pd.DataFrame(rows, index=t.index, columns=['page_k_min_inv', 'page_n', 'page_status', 'page_validity_ok', 'page_extrapolated_rh',
+                       'page_rh_clipped_for_check_pct', 'page_k_rh_clipped_check_min_inv', 'page_k_extrapolation_difference_pct'])
+    return out
+
+
 def calculate_equilibrium_moisture_profile(
     psychro_df: pd.DataFrame,
     drying_temperature_c: float,
@@ -1134,7 +1299,7 @@ def calculate_equilibrium_moisture_profile(
 
     result["drying_air_inlet_rh_pct"] = rh_drying
 
-    oswin = modified_oswin_wheat_pionier(
+    oswin = equilibrium_moisture_series(
         temperature_c=result["drying_air_temperature_c"],
         relative_humidity_pct=result["drying_air_inlet_rh_pct"],
     )
@@ -1360,7 +1525,7 @@ def prepare_heat_mass_transfer_inputs(
 
     result = equilibrium_profile.copy()
 
-    page = page_k_wheat_pionier(
+    page = drying_rate_series(
         temperature_c=result["drying_air_temperature_c"],
         relative_humidity_pct=result["drying_air_inlet_rh_pct"],
         air_velocity_m_s=air_velocity_m_s,
@@ -1524,7 +1689,7 @@ def saturation_humidity_ratio_kg_kg(
     """
     Saturation humidity ratio, kg water / kg dry air.
     """
-    p_ws = float(
+    p_ws = moist_psat(float(temperature_c)) if MAT['key'] == 'apple' else float(
         saturation_vapor_pressure_kpa(
             pd.Series([temperature_c], dtype="float64")
         ).iloc[0]
@@ -1571,7 +1736,7 @@ def relative_humidity_scalar_pct(
         / (0.621945 + humidity_ratio_kg_kg)
     )
 
-    p_ws = float(
+    p_ws = moist_psat(float(temperature_c)) if MAT['key'] == 'apple' else float(
         saturation_vapor_pressure_kpa(
             pd.Series([temperature_c], dtype="float64")
         ).iloc[0]
@@ -1593,6 +1758,13 @@ def equilibrium_moisture_oswin_scalar(
     Returns:
         Xeq, validity
     """
+    if MAT['key'] == 'apple':
+        if not (0.0 <= temperature_c <= 80.0 and 0.0 < relative_humidity_pct <= 100.0):
+            return float("nan"), False
+        c1, c2, c3 = MAT['osw']
+        aw = min(0.95, max(0.01, relative_humidity_pct / 100.0))
+        return float((c1 + c2 * temperature_c) * (aw / (1.0 - aw)) ** (1.0 / c3)), True
+
     if not (
         10.0 <= temperature_c <= 50.0
         and 5.7 <= relative_humidity_pct <= 86.8
@@ -1633,6 +1805,13 @@ def page_k_scalar_wheat_pionier(
     T or v outside their experimental range => no calculation.
     """
     import math
+
+    if MAT['key'] == 'apple':
+        if not (0.0 <= temperature_c <= 80.0 and 0.15 <= air_velocity_m_s <= 2.0 and 0.0 < relative_humidity_pct <= 100.0):
+            return float("nan"), "outside_page_domain"
+        tau, n = apple_tau_n(temperature_c, relative_humidity_pct, air_velocity_m_s)
+        inside = apple_in_domain(temperature_c, relative_humidity_pct, air_velocity_m_s)
+        return float(tau ** (-n)), "validated" if inside else "rh_extrapolation"
 
     if not (
         10.0 <= temperature_c <= 50.0
@@ -1843,8 +2022,8 @@ def simulate_zonal_coupled_drying_stage15(
 
     # Ramaj et al. (2021), розд. 2.1: зерно 0,159 кг/кг перед дослідами
     # зволожили до 0,282 ± 0,015 кг/кг d.b.; сушіння починалося з цього стану.
-    source_initial_x_db = 0.282
-    source_initial_x_uncertainty = 0.015
+    source_initial_x_db = 0.282 if MAT['key'] == 'wheat' else MAT['x_max']
+    source_initial_x_uncertainty = 0.015 if MAT['key'] == 'wheat' else 0.0
     source_upper_observed_x_db = (
         source_initial_x_db
         + source_initial_x_uncertainty
@@ -2097,6 +2276,8 @@ def simulate_zonal_coupled_drying_stage15(
                     * math.exp(-exponent_increment)
                 )
 
+                if MAT['key'] == 'apple':
+                    x_page = apple_step(x_old, float(initial_x_db), xeq, zone_in_t, zone_in_rh, velocity_page, dt_min)
                 x_page = max(
                     float(target_x_db),
                     float(x_page),
@@ -2131,6 +2312,11 @@ def simulate_zonal_coupled_drying_stage15(
                 else:
                     air_capacity_path_kg = float("inf")
 
+                if MAT['key'] == 'apple' and math.isfinite(w_sat_ad):
+                    # Зовнішній масообмін: поверхня скибки за температури мокрого термометра (аналогія Льюїса).
+                    fresh_zone_kg = dry_mass_zone * (1.0 + float(initial_x_db))
+                    g_ext = apple_heat_coefficient(velocity_page, zone_in_t) / 1006.0 * apple_surface_m2(fresh_zone_kg)
+                    air_capacity_path_kg = min(air_capacity_path_kg, max(0.0, g_ext * (w_sat_ad - zone_in_w) * dt_s))
                 actual_removed_path_kg = min(
                     page_removed_path_kg,
                     air_capacity_path_kg,
@@ -6465,15 +6651,15 @@ def calculate_product_temperature_stage24(
     bed_volume_m3 = float(geometry.get("product_layer_volume_m3", 0.0))
     bulk_density_kg_m3 = float(geometry.get("calculated_bulk_loading_kg_m3", 0.0))
     if bed_volume_m3 <= 0:
-        raise ValueError("У геометрії не визначено додатний об'єм зернового шару.")
+        raise ValueError("У геометрії не визначено додатний об'єм шару.")
     if bulk_density_kg_m3 <= 0:
         raise ValueError("У геометрії не визначено додатну насипну густину шару.")
 
     porosity = 1.0 - bulk_density_kg_m3 / float(reference_kernel_density_kg_m3)
     if not (0.0 < porosity < 1.0):
         raise ValueError(
-            "Розрахована пористість зернового шару вийшла поза фізичним діапазоном 0<ε<1. "
-            "Перевірте геометрію шару та прийняту густину зернівки."
+            "Розрахована пористість шару вийшла поза фізичним діапазоном 0<ε<1. "
+            "Перевірте геометрію шару та прийняту густину продукту."
         )
 
     result = coupled_profile.copy()
@@ -6974,7 +7160,7 @@ def calculate_corrected_heat_balance_stage24(
         ),
         "model_status": (
             "уточнений one-way динамічний баланс; "
-            "без повторної ітерації Page-кінетики"
+            "без повторної ітерації кінетики"
         ),
     }
 
@@ -8416,7 +8602,7 @@ STAGE30_PARAMS = {
              'Припущення в межах 25–50 Вт/(м²·К) для води в ребристих трубах і повітря (Bergman et al. [7], табл. типових U).'),
     'hx_dtw': (30, 'Охолодження води в HX ΔTв, К', 5.0, 1.0, 20.0, 0.5, 'Припущення; визначає витрату води через HX.'),
     'hx_reserve': (30, 'Запас потужності HX, –', 1.15, 1.0, 2.0, 0.05, 'Припущення.'),
-    'bulk_ref': (31, 'Насипна густина зерна для товщини шару, кг/м³', 782.46, 300.0, 900.0, 1.0,
+    'bulk_ref': (31, 'Насипна густина зерна для товщини шару, кг/м³ (лише пшениця)', 782.46, 300.0, 900.0, 1.0,
                  'Ramaj et al. (2022), cv. Pionier — те саме значення, що контрольне на етапі 24.'),
     'mesh_zeta': (31, 'Опір сітки лотка ζс, –', 2.0, 0.0, 50.0, 0.5, 'Припущення; уточнити за паспортом сітки.'),
     'dp_hx': (31, 'Опір HX по повітрю, Па', 30.0, 0.0, 500.0, 5.0, 'Припущення за розрахункової витрати.'),
@@ -8485,8 +8671,9 @@ def moist_tdp(w, p):
 
 def oswin_water_activity(x_db, t):
     """Обернена формула 13.1: рівноважна відносна вологість повітря над зерном, частка."""
-    base = max(1e-9, 0.129 - 6.46e-4 * t)
-    r = (max(x_db, 1e-9) / base) ** 2.944
+    c1, c2, c3 = MAT['osw']
+    base = max(1e-9, c1 + c2 * t)
+    r = (max(x_db, 1e-9) / base) ** c3
     return r / (1.0 + r)
 
 
@@ -8567,6 +8754,12 @@ def stage31_bed_pressure_gradient(v: float) -> tuple[float, float]:
     return d272, ergun
 
 
+def tray_slice_resistance(coverage: float) -> float:
+    """ζ перфорованої перешкоди з часткою вільного перерізу f = 1 − φ (Ідельчик)."""
+    f = 1.0 - coverage
+    return (0.707 * (1.0 - f) ** 0.5 + 1.0 - f) ** 2 / f ** 2
+
+
 def stage31_aerodynamics(v, area_path, paths, mass_kg, drying_area, trays, t_out, p) -> dict:
     """Етап 31А: повний опір повітряного тракту й потужність єдиного вентилятора на виході."""
     import math
@@ -8576,18 +8769,27 @@ def stage31_aerodynamics(v, area_path, paths, mass_kg, drying_area, trays, t_out
     in_series = max(1.0, trays / paths)
     grad, ergun = stage31_bed_pressure_gradient(v)
     dp_bed = grad * layer * in_series
+    coverage, bed_name, in_range = None, 'Шар зерна (ASABE D272.3)', v <= 0.203
+    if MAT['key'] == 'apple':
+        coverage = mass_kg / (MAT['rho'] * MAT['slice_mm'] / 1000.0 * drying_area)
+        if coverage > 0.90:
+            raise ValueError(f"Яблука не вміщуються на лотки в один шар: скибки займуть {100 * coverage:.0f} % площі, допустимо 90 %. "
+                             f"Найбільше завантаження — {0.90 * MAT['rho'] * MAT['slice_mm'] / 1000.0 * drying_area:.1f} кг. Зменш масу або додай лотки.")
+        layer = MAT['slice_mm'] / 1000.0
+        dp_bed = tray_slice_resistance(coverage) * rho * v * v / 2 * in_series
+        grad, ergun, bed_name, in_range = dp_bed / (layer * in_series), float('nan'), 'Лотки зі скибками (Ідельчик)', True
     dp_mesh = p['mesh_zeta'] * rho * v * v / 2 * in_series
     d_need = math.sqrt(4 * flow / (math.pi * p['duct_vmax']))
     d = next((x / 1000 for x in STAGE31_DUCTS_MM if x / 1000 >= d_need - 1e-9), STAGE31_DUCTS_MM[-1] / 1000)
     vd = 4 * flow / (math.pi * d * d)
     f = friction_factor(rho * vd * d / 1.9e-5, 0.00015 / d)
     dp_duct = (f * p['duct_len'] / d + p['duct_zeta']) * rho * vd * vd / 2
-    parts = {'Шар зерна (ASABE D272.3)': dp_bed, 'Сітки лотків': dp_mesh, 'Теплообмінник': p['dp_hx'],
+    parts = {bed_name: dp_bed, 'Сітки лотків': dp_mesh, 'Теплообмінник': p['dp_hx'],
              'Рекуператор, два канали': 2 * p['dp_rec'], 'Повітропроводи': dp_duct}
     total = sum(parts.values())
     return dict(flow_m3_s=flow, flow_m3_h=flow * 3600, layer_real_m=layer, layers_in_series=in_series, dp_parts_pa=parts,
                 dp_total_pa=total, dp_design_pa=total * p['dp_reserve'], bed_grad_pa_m=grad, bed_ergun_pa_m=ergun,
-                bed_in_range=v <= 0.203, duct_d_m=d, duct_v_m_s=vd,
+                bed_in_range=in_range, coverage=coverage, duct_d_m=d, duct_v_m_s=vd,
                 fan_w=flow * total * p['dp_reserve'] / p['fan_eff'])
 
 
@@ -8732,7 +8934,7 @@ def stage30_collect_base(state, product, mass_kg, step_minutes, params, scale=No
         area_path=float(s15['active_flow_area_per_path_m2']), paths=int(s15['parallel_path_count']),
         zones=int(s15['zone_count']), v=float(state['stage14_air_velocity_m_s']), eps=min(0.95, max(0.0, float(opt26['recup']) + sc['eps'])),
         ach=float(opt26['air_changes']), h_in_night=float(opt26['night_h_inside']), h_out_min=float(opt26['night_h_outside_min']),
-        k_scale=sc['k'], ua_scale=sc['ua'], dp_scale=sc['dp'], params=dict(params))
+        k_scale=sc['k'], ua_scale=sc['ua'], dp_scale=sc['dp'], params=dict(params), **({'mat': dict(MAT)} if MAT['key'] == 'apple' else {}))
 
 
 def stage39_build_design(b: dict, v=None, tdry=None, eps=None, area=None, vw=0.1, mpcm=0.0, pv_kwp=0.0, bat_kwh=0.0,
@@ -8744,7 +8946,7 @@ def stage39_build_design(b: dict, v=None, tdry=None, eps=None, area=None, vw=0.1
     eps = b['eps'] if eps is None else float(eps)
     area = float(b['col']['gross_area_m2']) if area is None else float(area)
     if not 0.15 <= v <= 1.0:
-        raise ValueError('Швидкість повітря поза областю Page 0,15–1,00 м/с.')
+        raise ValueError('Швидкість повітря поза межами моделі 0,15–1,00 м/с.')
     n0 = b['n0']
     active = [i for i in range(n0, len(b['ta'])) if b['day'][i]]
     if not active:
@@ -8771,6 +8973,8 @@ def stage39_build_design(b: dict, v=None, tdry=None, eps=None, area=None, vw=0.1
     re = 1.12 * v * 0.00449 / 1.9e-5
     h_p = (2 + 1.1 * re ** 0.6 * 0.71 ** (1 / 3)) * 0.027 / 0.00449
     ua_grain = h_p * 6.0 / 0.00449 * b['mass'] / 1351.4 / 1000.0
+    if MAT['key'] == 'apple':
+        ua_grain = apple_heat_coefficient(v, tdry) * apple_surface_m2(b['mass']) / 1000.0
     u_ch = aero['flow_m3_s'] / float(b['geom']['gross_flow_area_m2'])
     h_in = max(b['h_in_night'], flat_plate_h(u_ch, float(b['geom']['flow_path_length_m']), tdry))
     return dict(v=v, tdry=tdry, eps=eps, area=area, vw=float(vw), mpcm=float(mpcm), pv_kwp=float(pv_kwp), bat_kwh=float(bat_kwh),
@@ -8822,13 +9026,14 @@ def pcm_entropy_kj_kg_k(t_c, cfg):
 
 
 def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання', allow_night_drying=False, max_substep_s=120.0,
-                           exergy=False) -> tuple[pd.DataFrame, dict]:
+                           exergy=False, reload_h=None) -> tuple[pd.DataFrame, dict]:
     """
     Етапи 35–38. Єдина часова модель: колектор, бак із PCM, ТЕН, HX, рекуператор, зерно по зонах,
     огородження, ФЕМ, АКБ та автоматичне керування. На кожному підкроці стан повітря після
     рекуператора, HX, зерна та стінки узгоджується ітераційно (етап 37).
 
     Режим бака визначає програма за чистим тепловим потоком, а не ручні клапани.
+    reload_h — тривалість перезавантаження; якщо задано, партії йдуть одна за одною (дводенний цикл).
     """
     import math
     if night not in ('Без дії', 'Провітрювання', 'Підігрів'):
@@ -8841,6 +9046,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
     nz, md, cs, cwat = b['zones'], b['md'], b['cs'], b['cwat']
     mdz = md / nz
     x0, xt, n_page = b['x0'], b['xt'], 0.784
+    wheat = MAT['key'] == 'wheat'
     tdry, mda, area = d['tdry'], d['mda'], d['area']
     kv = 2.8e-3 * d['v'] ** 0.025 * b['k_scale']
     cw = d['vw'] * cfg['water_density_kg_m3'] * cfg['water_cp_kj_kg_k']
@@ -8908,6 +9114,9 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
     min_margin_t = None
     u0, hg0, uw0, eb0 = u_tank(), h_grain(), u_wall(), e_b
     rows = []
+    batches, reload_left, first_i, swap_h, swap_w, wait_cold, wait_el = [], 0.0, None, 0.0, 0.0, 0.0, 0.0
+    amb_start = abs(b['tg0'] - b['ta'][n0]) < 0.05
+    use_keys = ('use_col', 'use_water', 'use_pcm', 'use_ten', 'use_pv', 'use_bat')
     rv = 0.4615
     ts_sun = 5777.0
     for i in range(n):
@@ -8923,6 +9132,7 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
         r = dict.fromkeys(('q_col', 'q_hx', 'q_need', 'q_ten', 'q_loss', 'q_rec', 'q_wall', 'q_curt', 'fan', 'load', 'pv', 'unmet', 'pvc', 'evap', 't_in', 't_out',
                            'rh_out', 'dry', 'chg', 'disc', 'net'), 0.0)
         margin_min = float('nan')
+        use0, batch0 = [E[k_] for k_ in use_keys], len(batches) + 1
         for _ in range(ns):
             u_before = u_tank()
             # --- доступна електроенергія; пріоритет: контролер → вентилятор → насоси → ТЕН
@@ -8941,7 +9151,9 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
             q_col_gross = qs * area / 1000 if coll_on else 0.0
             # --- чи потрібне сушіння зараз
             xm = sum(x) / nz
-            need = (not pre) and xm > xt + 1e-9 and (b['day'][i] or allow_night_drying)
+            need = (not pre) and xm > xt + 1e-9 and (b['day'][i] or allow_night_drying) and reload_left <= 1e-9
+            if not pre:
+                reload_left = max(0.0, reload_left - dth)
             q_hx = q_need = q_rec = q_wall_sum = q_out_sum = evap_kg = 0.0
             q6 = q9 = q_prod = q_cond = 0.0
             fan_kw = pump_h = 0.0
@@ -8973,14 +9185,19 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                     nx, nt, dm_sum, q_abs, h_vap, exw, exg, exe, extr = [], [], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False
                     for z in range(nz):
                         rh = moist_rh(t, wz, pk)
-                        extr = extr or not 20.0 <= rh <= 60.0
+                        extr = extr or (not 20.0 <= rh <= 60.0 if wheat else not apple_in_domain(t, rh, d['v']))
                         rho_ = min(86.8, max(5.7, rh))
                         tq = min(50.0, max(10.0, t))
                         aw = rho_ / 100
                         xeq = (0.129 - 6.46e-4 * tq) * (aw / (1 - aw)) ** (1 / 2.944)
                         k = kv * math.exp(0.059 * tq) * rho_ ** (-0.139)
                         dm = 0.0
-                        if x[z] > xeq + 1e-9:
+                        if not wheat:
+                            xeq = equilibrium_moisture_oswin_scalar(min(80.0, max(0.0, t)), max(0.1, min(100.0, rh)))[0]
+                            dm = max(0.0, mdz * (x[z] - apple_step(x[z], x0, xeq, min(80.0, max(0.0, t)), rh, d['v'], dtm, b['k_scale'])))
+                            # Зовнішній масообмін із поверхні скибок обмежує початок сушіння; T поверхні — наприкінці кроку.
+                            dm = apple_zone_evaporation(dm, x[z], tg[z], t, wz, pk, d['ua_grain'] / nz, mda, mdz * (cs + x[z] * cwat), dt)
+                        elif x[z] > xeq + 1e-9:
                             mr = min(1.0, (x[z] - xeq) / (x0 - xeq))
                             te_ = (-math.log(mr) / k) ** (1 / n_page) if mr < 1.0 else 0.0
                             dm = mdz * (x[z] - xeq - (x0 - xeq) * math.exp(-k * (te_ + dtm) ** n_page))
@@ -9057,6 +9274,9 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                         X['exh'] += e_x * k_
                     x, tg = nx, nt
                     dry_h += dth
+                    if first_i is None:
+                        first_i = b['index'][i] + pd.Timedelta(seconds=dt * _)
+                        first_h = dry_h - dth
                     extrap_h += dth if extr else 0.0
                     max_tg = max(max_tg, max(tg))
                     r['t_in'] += t_in
@@ -9065,7 +9285,17 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                     r['dry'] += 1
                     if sum(x) / nz <= xt + 1e-9 and end_time is None:
                         end_time = b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1))
+                    if reload_h is not None and sum(x) / nz <= xt + 1e-9:
+                        # партію вивантажено, у камеру завантажено нову
+                        batches.append({'batch': len(batches) + 1, 'start': first_i, 'end': b['index'][i] + pd.Timedelta(seconds=dt * (_ + 1)),
+                                        'drying_h': dry_h - first_h, 'moisture_wb_pct': 100 * sum(x) / nz / (1 + sum(x) / nz), 'grain_temp_c': sum(tg) / nz,
+                                        'spread_wb_pct': 100 * x[-1] / (1 + x[-1]) - 100 * x[0] / (1 + x[0])})
+                        h_old, x_old = h_grain(), sum(x) / nz
+                        x, tg = [x0] * nz, [ta if amb_start else b['tg0']] * nz
+                        swap_h, swap_w = swap_h + h_grain() - h_old, swap_w + md * (x0 - x_old)
+                        reload_left, first_i, t_exh, fan_on = float(reload_h), None, None, False
                 else:
+                    wait_el, wait_cold = (wait_el + dth, wait_cold) if drying else (wait_el, wait_cold + dth)
                     drying = False
                     fan_on = False
                     wait_h += dth
@@ -9099,28 +9329,37 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
                     left -= pump_h
                 left -= vent_kw
                 load += vent_kw
-                mv = m_ch * ach / 3600
-                wc = chamber_w(wg, ach)
-                g_w = [b['h_in_night'] / 1000 * wl['area'] for wl in b['walls']]
-                # T повітря камери: зерно, стінки, інфільтрація та HX у квазістаціонарному балансі.
-                tc = ((qn + g_gr * tm + sum(g_ * ts[0] for g_, ts in zip(g_w, walls)) + mv * cpa * ta) / (g_gr + sum(g_w) + mv * cpa))
-                me = mv * (wc - wa) * dt
-                wnew, qw, qo_, mc = [], 0.0, 0.0, 0.0
-                for wl, tt in zip(b['walls'], walls):
-                    wsurf = moist_w(tt[0], 100.0, pk)
-                    c_ = b['h_in_night'] / 1006.0 * wl['area'] * max(0.0, wc - wsurf) * dt
-                    a_, qi, qo = stage37_wall_step(tt, wl, b['h_in_night'], tc, h_out, ta, c_ * (2501 - 2.326 * tc) / dt, dt)
-                    E['wall_lat'] += c_ * (2501 - 2.326 * tc) / 3600
-                    wnew.append(a_)
-                    qw += qi
-                    qo_ += qo
-                    mc += c_
+                # Яблука наприкінці сушіння мають малу теплоємність, тому їхню T шукаємо неявно; для зерна досить одного проходу.
+                ts_, prev_ = tm, None
+                for _k in range(1 if wheat else 30):
+                    mv = m_ch * ach / 3600
+                    wc = chamber_w(moist_w(ts_, 100 * min(0.95, oswin_water_activity(xm, ts_)), pk), ach)
+                    g_w = [b['h_in_night'] / 1000 * wl['area'] for wl in b['walls']]
+                    # T повітря камери: зерно, стінки, інфільтрація та HX у квазістаціонарному балансі.
+                    tc = ((qn + g_gr * ts_ + sum(g_ * ts[0] for g_, ts in zip(g_w, walls)) + mv * cpa * ta) / (g_gr + sum(g_w) + mv * cpa))
+                    me = mv * (wc - wa) * dt
+                    wnew, qw, qo_, mc = [], 0.0, 0.0, 0.0
+                    for wl, tt in zip(b['walls'], walls):
+                        wsurf = moist_w(tt[0], 100.0, pk)
+                        c_ = b['h_in_night'] / 1006.0 * wl['area'] * max(0.0, wc - wsurf) * dt
+                        a_, qi, qo = stage37_wall_step(tt, wl, b['h_in_night'], tc, h_out, ta, c_ * (2501 - 2.326 * tc) / dt, dt)
+                        wnew.append(a_)
+                        qw += qi
+                        qo_ += qo
+                        mc += c_
+                    q_wall_sum, q_out_sum = qw, qo_
+                    loss_m = me + mc
+                    c0 = md * (cs + xm * cwat)
+                    q_v = mv * cpa * (tc - ta)
+                    t1 = (c0 * tm + (qn - qw - q_v) * dt - loss_m * 2501.0) / (c0 - 2.326 * loss_m)
+                    err_ = t1 - ts_
+                    if wheat or abs(err_) < 0.002:
+                        break
+                    slope_ = -1.0 if prev_ is None or abs(ts_ - prev_[0]) < 1e-9 else min(-0.05, (err_ - prev_[1]) / (ts_ - prev_[0]))
+                    prev_ = (ts_, err_)
+                    ts_ -= err_ / slope_ if _k else -0.5 * err_
                 walls = wnew
-                q_wall_sum, q_out_sum = qw, qo_
-                loss_m = me + mc
-                c0 = md * (cs + xm * cwat)
-                q_v = mv * cpa * (tc - ta)
-                t1 = (c0 * tm + (qn - qw - q_v) * dt - loss_m * 2501.0) / (c0 - 2.326 * loss_m)
+                E['wall_lat'] += mc * (2501 - 2.326 * tc) / 3600
                 tg = [tt + t1 - tm for tt in tg]
                 x = [xx - loss_m / md for xx in x]
                 m_vent += me
@@ -9251,6 +9490,8 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
             'evaporated_kg': r['evap'], 'wall_surface_c': min(ts[0] for ts in walls) if not pre else float('nan'), 'dew_margin_k': margin_min,
             'pv_kw': r['pv'], 'electric_load_kw': r['load'], 'fan_kw': r['fan'], 'pv_curtailed_kw': r['pvc'], 'electric_unmet_kw': r['unmet'],
             'battery_soc_pct': 100 * e_b / cap_b if cap_b > 0 else 0.0})
+        if reload_h is not None:
+            rows[-1].update({'batch': 0 if pre else batch0, 'day_mode': bool(b['day'][i]), 'reload_h_left': reload_left, 'dry_share': r['dry'] / ns}, **{k_ + '_kwh': E[k_] - v_ for k_, v_ in zip(use_keys, use0)})
     prof = pd.DataFrame(rows, index=pd.DatetimeIndex(b['index'], name='time_local'))
     wb = [100 * xx / (1 + xx) for xx in x]
     dur = prof[prof['fan_on']]
@@ -9259,10 +9500,10 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
     # Баланси: бак, повітря із зерном та стінкою, стінка, шина постійного струму.
     fan_main = kw_fan * dry_h
     res_tank = (u_tank() - u0) - (E['col'] + E['ten'] - E['hx'] - E['tank_loss'])
-    res_ch = (h_grain() - hg0) - (E['hx'] + fan_main + E['air_in'] - E['air_out'] - E['wall_in'] - E['vent'] - E['cond_h'])
+    res_ch = (h_grain() - hg0) - (E['hx'] + fan_main + E['air_in'] - E['air_out'] - E['wall_in'] - E['vent'] - E['cond_h']) - swap_h
     res_wall = (u_wall() - uw0) - (E['wall_in'] + E['wall_lat'] - E['wall_out'])
     res_el = E['pv'] + E['unmet'] - E['pv_curt'] - E['load'] - E['bat_loss'] - (e_b - eb0)
-    res_water = md * (x0 - sum(x) / nz) - m_evap - m_vent - m_cond
+    res_water = md * (x0 - sum(x) / nz) + swap_w - m_evap - m_vent - m_cond
     s = dict(energy=E, exergy=X, patent=Q, finished=done, end_time=str(end_time) if done else '', drying_hours=dry_h, waiting_hours=wait_h,
         water_evaporated_kg=m_evap, final_moisture_wb_pct=sum(wb) / nz, moisture_spread_pct=spread,
         max_grain_temp_c=max_tg if dry_h > 0 else float('nan'), min_dew_margin_k=min_margin, min_dew_margin_time=str(min_margin_t),
@@ -9273,6 +9514,8 @@ def simulate_dryer_stage38(b: dict, d: dict, night='Провітрювання',
         battery_soc_start_pct=start_soc, final_water_c=tw, tank_capacity_kwh=e_nom, tank_change_kwh=u_tank() - u0, battery_change_kwh=e_b - eb0,
         min_battery_soc_pct=float(prof['battery_soc_pct'].min()), residual_tank_kwh=res_tank, residual_chamber_kwh=res_ch,
         residual_wall_kwh=res_wall, residual_electric_kwh=res_el, residual_water_kg=res_water, substep_s=dt)
+    if reload_h is not None:
+        s.update(batches=pd.DataFrame(batches, columns=['batch', 'start', 'end', 'drying_h', 'moisture_wb_pct', 'grain_temp_c', 'spread_wb_pct']), wait_cold_h=wait_cold, wait_power_h=wait_el)
     return prof, s
 
 
@@ -9387,14 +9630,15 @@ def stage39_checks(b, d, s) -> pd.DataFrame:
         ('Сушіння без пауз через нестачу теплоти', s['waiting_hours'] < 1e-9, f"очікування {s['waiting_hours']:.2f} год"),
         ('Покриття теплової потреби ≥ 99,9 %', s['heat_coverage_pct'] >= 99.9, f"{s['heat_coverage_pct']:.2f} %"),
         ('Електроспоживання покрито ФЕМ та АКБ', s['electric_unmet_kwh'] <= 0.001 * max(1e-9, s['energy']['load']), f"дефіцит {s['electric_unmet_kwh']:.3f} кВт·год"),
-        ('Температура зерна не вища за допустиму', not s['max_grain_temp_c'] > b['tmax_prod'], f"{s['max_grain_temp_c']:.1f} °C за межі {b['tmax_prod']:.0f} °C"),
+        ('Температура продукту не вища за допустиму', not s['max_grain_temp_c'] > b['tmax_prod'], f"{s['max_grain_temp_c']:.1f} °C за межі {b['tmax_prod']:.0f} °C"),
         ('Немає конденсації на стінках камери', s['condensate_kg'] <= 1e-6, f"найменший запас {s['min_dew_margin_k']:.1f} К, конденсат {s['condensate_kg']*1000:.1f} г"),
-        ('Нерівномірність вологості між першим і останнім шаром ≤ 2 % w.b.', s['moisture_spread_pct'] <= 2.0, f"{s['moisture_spread_pct']:.2f} % w.b."),
-        ('Опір шару в області ASABE D272.3 (v ≤ 0,203 м/с)', d['aero']['bed_in_range'], f"v = {d['v']:.2f} м/с"),
+        (f"Нерівномірність вологості між першим і останнім шаром ≤ {MAT['spread']:.0f} % w.b.", s['moisture_spread_pct'] <= MAT['spread'], f"{s['moisture_spread_pct']:.2f} % w.b."),
+        (('Опір шару в області ASABE D272.3 (v ≤ 0,203 м/с)', d['aero']['bed_in_range'], f"v = {d['v']:.2f} м/с") if MAT['key'] == 'wheat' else
+         ('Скибки лежать в один шар (не більше 90 % площі лотка)', d['aero']['coverage'] <= 0.90, f"{100 * d['aero']['coverage']:.0f} % площі")),
         ('Лотки вміщуються в камеру', bool(g['tray_fits_in_plan'] and g['stack_fits_height']), ''),
         ('Бак у межах допустимого об’єму', d['tank']['tank_internal_volume_m3'] <= float(b['cfg']['tank_volume_limit_m3']), f"{d['tank']['tank_internal_volume_m3']:.3f} м³"),
         ('PCM однорідний за температурою (Bi ≤ 0,1)', d['mpcm'] <= 0 or d['tank']['pcm_biot'] <= 0.1, f"Bi = {d['tank']['pcm_biot']:.1f}"),
-        ('RH сушильного агента в області Page (20–60 %)', s['page_extrapolation_pct'] <= 0, f"екстраполяція {s['page_extrapolation_pct']:.0f} % часу"),
+        (('RH сушильного агента в області Page (20–60 %)' if MAT['key'] == 'wheat' else 'T, RH, v і товщина в області дослідів Midilli'), s['page_extrapolation_pct'] <= 0, f"екстраполяція {s['page_extrapolation_pct']:.0f} % часу"),
     ]
     return pd.DataFrame([(a, 'так' if ok else 'НІ', c) for a, ok, c in rows], columns=['Перевірка', 'Виконано', 'Значення'])
 
@@ -9412,7 +9656,7 @@ def stage40_indicators(b, d, s) -> pd.DataFrame:
         ('Тривалість активного сушіння', s['drying_hours'], 'год'),
         ('Видалено води', s['water_evaporated_kg'], 'кг'),
         ('Питома продуктивність за вологою', s['water_evaporated_kg'] / max(1e-9, s['drying_hours']) / active_area, 'кг/(м²·год)'),
-        ('Продуктивність за сирим зерном', b['mass'] / max(1e-9, s['drying_hours']), 'кг/год'),
+        ('Продуктивність за сирим продуктом', b['mass'] / max(1e-9, s['drying_hours']), 'кг/год'),
         ('Теплота, передана сушильному агенту', e['hx'], 'кВт·год'),
         ('Теплота, повернута рекуператором', e['rec'], 'кВт·год'),
         ('Електроенергія допоміжного обладнання', el, 'кВт·год'),
@@ -9477,6 +9721,172 @@ def stage40_sources_chart(t: pd.DataFrame):
     return (bars + base.mark_text(dy=-10, fontSize=15, fontWeight='bold', color='#808080').encode(text='label:N')).properties(height=360)
 
 
+# ---- Дводенний цикл: партії одна за одною (доповнення до етапу 38) ---------------
+def cycle_size_electric(load_kw, pv1_kw, dt_h, night_kwh, n0, p) -> dict:
+    """
+    АКБ покриває найбільше навантаження однієї ночі. ФЕМ за робочий період виробляють не менше, ніж споживає сушарка,
+    тому початковий заряд АКБ не маскує дефіцит. З придатних пар береться найменша АКБ, з якою ФЕМ не більше
+    ніж на чверть перевищують найменшу можливу потужність.
+    """
+    total, sun = sum(load_kw) * dt_h, sum(pv1_kw[n0:])
+    least = max(1, int(-(-sum(load_kw[n0:]) / p['bat_eta'] ** 2 // max(1e-9, sun * p['pv_module_w'] / 1000))))
+    need, found = night_kwh / (p['bat_dod'] * p['bat_eta']), []
+    for bat in STAGE34_BATTERIES_KWH:
+        if bat < need - 1e-9 or max(load_kw) > p['bat_c'] * bat + 1e-9:
+            continue
+        for n in range(least, 201):
+            r = stage34_battery_run(load_kw, pv1_kw, n * p['pv_module_w'] / 1000, bat, dt_h, p)
+            if r['unmet_kwh'] <= 0.001 * total:
+                found.append(dict(pv_kwp=n * p['pv_module_w'] / 1000, modules=n, bat_kwh=bat, bat_need_kwh=need, load_kwh=total, found=True, **r))
+                break
+    if not found:
+        return dict(pv_kwp=200 * p['pv_module_w'] / 1000, bat_kwh=STAGE34_BATTERIES_KWH[-1], bat_need_kwh=need, load_kwh=total, found=False)
+    lim = 1.25 * min(x['pv_kwp'] for x in found) + 1e-9
+    return next(x for x in found if x['pv_kwp'] <= lim)
+
+
+def cycle_run(b, d, reload_h, around_clock=True, size_power=True, night='Провітрювання') -> tuple[dict, pd.DataFrame, dict]:
+    """Партії йдуть одна за одною. ФЕМ і АКБ за потреби підбираються за формулами етапу 34 під це навантаження."""
+    p = b['params']
+    if size_power:
+        load = simulate_dryer_stage38(b, dict(d, pv_kwp=1000.0, bat_kwh=1000.0, ten_kw=0.0), night=night, allow_night_drying=around_clock, reload_h=reload_h)[0]
+        pv1 = [stage32_pv_specific_power(g * p['design_sun'], t, p) for g, t in zip(b['gpv'], b['ta'])]
+        dark = pd.Series([not (x or i < b['n0']) for i, x in enumerate(b['day'])], index=load.index)
+        nights = (load['electric_load_kw'][dark] * b['step_min'] / 60).groupby((dark != dark.shift()).cumsum()[dark]).sum()
+        el = cycle_size_electric(load['electric_load_kw'].tolist(), pv1, b['step_min'] / 60, float(nights.max()) if len(nights) else 0.0, b['n0'], p)
+        d = dict(d, pv_kwp=el['pv_kwp'], bat_kwh=el['bat_kwh'], electric=el)
+    prof, s = simulate_dryer_stage38(b, d, night=night, allow_night_drying=around_clock, reload_h=reload_h)
+    if size_power:
+        # ТЕН теж бере енергію з АКБ: якщо до ранку її бракує, ємність збільшуємо.
+        for bat in (x for x in STAGE34_BATTERIES_KWH if x > d['bat_kwh']):
+            if s['electric_unmet_kwh'] <= 0.001 * s['energy']['load']:
+                break
+            d = dict(d, bat_kwh=bat)
+            prof, s = simulate_dryer_stage38(b, d, night=night, allow_night_drying=around_clock, reload_h=reload_h)
+    return d, prof, s
+
+
+def cycle_compare(b, d, reload_h, factors=(1, 2, 3), night='Провітрювання') -> tuple[pd.DataFrame, dict]:
+    """Порівнює роботу лише вдень і цілодобову роботу з різним об’ємом бака."""
+    h = b['step_min'] / 60
+    plan = [('Лише вдень', d, False, True), ('Цілодобово, обладнання однієї партії', d, True, False)]
+    for f in factors:
+        q = d if f == 1 else stage39_build_design(b, v=d['v'], tdry=d['tdry'], eps=d['eps'], area=d['area'], vw=d['vw'] * f, mpcm=d['mpcm'] * f, ten_kw=d['ten_kw'])
+        plan.append((f"Цілодобово, бак {1000 * q['tank']['tank_internal_volume_m3']:.0f} л", q, True, True))
+    rows, cases = [], {}
+    for name, q, clock, power in plan:
+        q, prof, s = cycle_run(b, q, reload_h, clock, power, night)
+        w = prof[prof['phase'] == 'Робочий цикл']
+        dark = w[~w['day_mode']]
+        n = len(s['batches'])
+        rows.append({'Варіант': name, 'Партій висушено': n, 'Продукту, кг': n * b['mass'], 'Сушіння вдень, год': (s['drying_hours'] - dark_hours(prof, b, s)),
+                     'Сушіння вночі, год': dark_hours(prof, b, s), 'Пауза: холодний бак, год': s['wait_cold_h'], 'Пауза: бракує струму, год': s['wait_power_h'],
+                     'Теплота бака вночі, кВт·год': float(dark['tank_to_air_kw'].sum() * h), 'Найнижча T води, °C': float(w['water_temp_c'].min()), 'Вологість наприкінці ряду, %': float(w['moisture_wb_pct'].iloc[-1]),
+                     'Бак, л': 1000 * q['tank']['tank_internal_volume_m3'], 'ФЕМ, Вт': 1000 * q['pv_kwp'], 'АКБ, кВт·год': q['bat_kwh']})
+        cases[name] = dict(design=q, profile=prof, summary=s)
+    return pd.DataFrame(rows), cases
+
+
+def dark_hours(prof, b, s) -> float:
+    """Години сушіння поза денним режимом."""
+    return float(prof.loc[(prof['phase'] == 'Робочий цикл') & ~prof['day_mode'].astype(bool), 'dry_share'].sum() * b['step_min'] / 60)
+
+
+def cycle_batches(prof, s) -> pd.DataFrame:
+    """Перелік партій для таблиці."""
+    q = s['batches']
+    day = prof['day_mode'].astype(bool)
+    rows = []
+    for _, r in q.iterrows():
+        m = (prof.index > r['start'] - (prof.index[1] - prof.index[0])) & (prof.index < r['end'])
+        part = prof[m & prof['fan_on']]
+        nd = float((~day[part.index]).mean()) if len(part) else 0.0
+        rows.append({'Партія': int(r['batch']), 'Початок': r['start'].strftime('%d.%m %H:%M'), 'Кінець': r['end'].strftime('%d.%m %H:%M'),
+                     'Сушіння, год': r['drying_h'], 'З паузами, год': (r['end'] - r['start']).total_seconds() / 3600,
+                     'Коли': 'вдень' if nd < 0.05 else 'вночі' if nd > 0.95 else 'вдень і вночі',
+                     'Кінцева вологість, % w.b.': r['moisture_wb_pct'], 'Різниця шарів, % w.b.': r['spread_wb_pct'], 'T продукту, °C': r['grain_temp_c']})
+    return pd.DataFrame(rows)
+
+
+def cycle_charts(prof, d, b, s) -> dict:
+    """Графіки дводенного циклу; ніч затінено."""
+    import altair as alt
+    w = prof[prof['phase'] == 'Робочий цикл'].copy()
+    w.index = w.index.tz_localize(None)
+    step = pd.Timedelta(minutes=b['step_min'])
+    dark = ~w['day_mode'].astype(bool)
+    grp = (dark != dark.shift()).cumsum()
+    nights = pd.DataFrame([{'a': g.index[0], 'z': g.index[-1] + step} for _, g in w[dark].groupby(grp[dark])], columns=['a', 'z'])
+    dom = [w.index[0].isoformat(), (w.index[-1] + step).isoformat()]
+    ax = lambda: alt.X('t:T', title=None, scale=alt.Scale(domain=dom), axis=alt.Axis(format='%d.%m %H:%M', tickCount=8, labelOverlap=True, grid=False))
+    shade = alt.Chart(nights).mark_rect(color='#808080', opacity=0.18).encode(x=alt.X('a:T', scale=alt.Scale(domain=dom), title=None), x2='z:T')
+    f = w.reset_index(names='t')
+    f['t'] += step  # стан наприкінці кроку
+    wet = 100 * b['x0'] / (1 + b['x0'])
+    ends = s['batches'].copy()
+    for c_ in ('start', 'end'):
+        ends[c_] = pd.to_datetime(ends[c_]).dt.tz_localize(None)
+    f['batch'] = [1 + int((ends['end'] <= x).sum()) for x in f['t']]
+    turn = pd.concat([pd.DataFrame({'t': [w.index[0]] + list(ends['end']), 'batch': range(1, len(ends) + 2), 'moisture_wb_pct': wet}),
+                      pd.DataFrame({'t': ends['end'], 'batch': ends['batch'], 'moisture_wb_pct': ends['moisture_wb_pct']})])
+    grain = pd.concat([f[['t', 'batch', 'moisture_wb_pct']], turn], ignore_index=True).sort_values(['batch', 't'])
+    grain['batch'] = grain['batch'].astype(int)
+    when = alt.Tooltip('t:T', title='Час', format='%d.%m %H:%M')
+    out = {}
+    lim = [min(10.0, float(f['moisture_wb_pct'].min()) - 1), float(f['moisture_wb_pct'].max()) + 1]
+    out['moisture'] = (shade + alt.Chart(grain).mark_line(strokeWidth=2, color='#257de0').encode(
+        x=ax(), y=alt.Y('moisture_wb_pct:Q', title='Вологість продукту, % w.b.', scale=alt.Scale(domain=lim, nice=False)), detail='batch:N',
+        tooltip=[when, alt.Tooltip('batch:Q', title='Партія'), alt.Tooltip('moisture_wb_pct:Q', title='Вологість, %', format='.1f')])).properties(height=240)
+    names = {'use_water_kwh': 'Вода бака', 'use_col_kwh': 'Колектор напряму', 'use_pcm_kwh': 'PCM бака', 'use_ten_kwh': 'ТЕН'}
+    hr = w[list(names)].clip(lower=0).resample('1h').sum().rename(columns=names)
+    long = hr.reset_index(names='t').melt('t', var_name='src', value_name='kwh')
+    long['y1'] = long.groupby('t')['kwh'].cumsum()
+    long['y0'] = long['y1'] - long['kwh']
+    long = long[long['kwh'] > 1e-4].copy()
+    long['a'], long['z'] = long['t'] + pd.Timedelta(minutes=4), long['t'] + pd.Timedelta(minutes=56)
+    out['heat'] = (shade + alt.Chart(long).mark_rect().encode(
+        x=alt.X('a:T', title=None, scale=alt.Scale(domain=dom), axis=alt.Axis(format='%d.%m %H:%M', tickCount=8, labelOverlap=True, grid=False)), x2='z:T',
+        y=alt.Y('y0:Q', title='Теплота в повітря, кВт·год за годину'), y2='y1:Q',
+        color=alt.Color('src:N', title=None, scale=alt.Scale(domain=list(names.values()), range=['#257de0', '#f47230', '#00b894', '#f2a600']), legend=alt.Legend(orient='top')),
+        tooltip=[when, alt.Tooltip('src:N', title='Джерело'), alt.Tooltip('kwh:Q', title='кВт·год', format='.2f')])).properties(height=280)
+    lines = f.melt('t', ['water_temp_c', 'pcm_temp_c'], 'kind', 'temp').dropna()
+    lines['kind'] = lines['kind'].map({'water_temp_c': 'Вода', 'pcm_temp_c': 'PCM'})
+    need = alt.Chart(pd.DataFrame({'y': [d['tdry']], 'txt': [f"повітря для сушіння {d['tdry']:.0f} °C"]}))
+    out['tank'] = (shade + alt.Chart(lines).mark_line(strokeWidth=2).encode(
+        x=ax(), y=alt.Y('temp:Q', title='Температура бака, °C', scale=alt.Scale(zero=False)),
+        color=alt.Color('kind:N', title=None, scale=alt.Scale(domain=['Вода', 'PCM'], range=['#257de0', '#00b894']), legend=alt.Legend(orient='top')),
+        tooltip=[when, alt.Tooltip('kind:N', title='Що'), alt.Tooltip('temp:Q', title='°C', format='.1f')])
+        + need.mark_rule(strokeDash=[5, 4], color='#808080').encode(y='y:Q')
+        + need.mark_text(align='left', dx=4, dy=-7, color='#808080', fontSize=12).encode(x=alt.value(0), y='y:Q', text='txt:N')).properties(height=260)
+    out['battery'] = (shade + alt.Chart(f).mark_line(strokeWidth=2, color='#257de0').encode(
+        x=ax(), y=alt.Y('battery_soc_pct:Q', title='Заряд АКБ, %', scale=alt.Scale(domain=[0, 100])),
+        tooltip=[when, alt.Tooltip('battery_soc_pct:Q', title='SOC, %', format='.0f')])).properties(height=200)
+    return out
+
+
+def cycle_night_text(prof, s, b) -> str:
+    """Словами: що робила сушарка першої ночі."""
+    w = prof[prof['phase'] == 'Робочий цикл']
+    dark = ~w['day_mode'].astype(bool)
+    if not dark.any():
+        return 'У розрахунковому ряді немає ночі: збільш тривалість процесу у вкладці 2.'
+    first = w[(dark != dark.shift()).cumsum() == (dark != dark.shift()).cumsum()[dark].iloc[0]]
+    h = b['step_min'] / 60
+    on = first[first['fan_on']]
+    span = f"{first.index[0]:%H:%M}–{first.index[-1] + pd.Timedelta(minutes=b['step_min']):%H:%M}"
+    dew = (f"На стінках випало {1000 * s['condensate_kg']:.0f} г конденсату." if s['condensate_kg'] > 5e-4 else 'Конденсату немає.')
+    if on.empty:
+        why = ('бракує електроенергії для вентилятора, хоча бак гарячий' if s['wait_power_h'] > s['wait_cold_h'] else 'сушіння вночі вимкнено' if s['wait_cold_h'] < 0.05 else 'бак холодний')
+        return (f"Перша ніч ({span}): сушарка не сушить — {why}. Вода в баку: увечері {first['water_temp_c'].iloc[0]:.0f} °C, вранці {first['water_temp_c'].iloc[-1]:.0f} °C; "
+                f"продукт вранці {first['grain_temp_c'].iloc[-1]:.0f} °C. {dew}")
+    src = {n: float(first[k].clip(lower=0).sum()) for n, k in (('вода бака', 'use_water_kwh'), ('PCM', 'use_pcm_kwh'), ('колектор', 'use_col_kwh'), ('ТЕН', 'use_ten_kwh'))}
+    tot = max(1e-9, sum(src.values()))
+    parts = ', '.join(f'{n} {100 * v / tot:.0f} %' for n, v in src.items() if v / tot >= 0.005)
+    last = on.index[-1] + pd.Timedelta(minutes=b['step_min'])
+    return (f"Перша ніч ({span}): сушіння йшло {first['dry_share'].sum() * h:.1f} год, востаннє о {last:%H:%M}. Теплота, {tot:.1f} кВт·год: {parts}. "
+            f"Вода в баку охолола з {first['water_temp_c'].iloc[0]:.0f} до {first['water_temp_c'].min():.0f} °C, АКБ розрядилася з {first['battery_soc_pct'].iloc[0]:.0f} до {first['battery_soc_pct'].min():.0f} %. {dew}")
+
+
 def stage40_patent_balance(s) -> pd.DataFrame:
     """Співвідношення узгодження теплових потоків пп. 2–3 формули винаходу (kᵢ = 1)."""
     rows = []
@@ -9506,7 +9916,7 @@ def stage41_exergy_table(s) -> pd.DataFrame:
         ('Теплообмінник вода–повітря', x['hx_w'], x['hx_a'], 'вода → повітря'),
         ('Рекуператор', x['rec_h'], x['rec_c'], 'відпрацьоване → свіже повітря'),
         ('Огородження камери', x['ch_wall'], 0.0, 'втрати крізь стінки'),
-        ('Камера з продуктом', x['ch_in'] + x['ch_w'], x['ch_out'] + x['ch_grain'], 'повітря й волога зерна → відпрацьоване повітря'),
+        ('Камера з продуктом', x['ch_in'] + x['ch_w'], x['ch_out'] + x['ch_grain'], 'повітря й волога продукту → відпрацьоване повітря'),
         ('Вентилятор і повітряний тракт', x['fan_in'], x['fan_out'], 'електроенергія → подолання опору'),
         ('Викид відпрацьованого повітря', x['exh'], 0.0, 'втрата з потоком'),
         ('Фотоелектричні модулі', x['sun_pv'], el_out, 'випромінювання → використана електроенергія'),
@@ -9588,7 +9998,7 @@ def stage42_optimize(b, share, velocities, temperatures, areas, weights, max_spr
 
 STAGE42_UNCERTAINTY = {
     'g': ('Сонячне випромінювання NASA', 0.10, '±10 % відн.'), 'ta': ('Температура зовнішнього повітря', 1.0, '±1 К'),
-    'k': ('Коефіцієнт Page k', 0.10, '±10 % відн.'), 'x0': ('Початкова вологість', 0.5, '±0,5 % w.b.'),
+    'k': ('Коефіцієнт швидкості сушіння k', 0.10, '±10 % відн.'), 'x0': ('Початкова вологість', 0.5, '±0,5 % w.b.'),
     'eta0': ('η₀ колектора', 0.03, '±3 % відн.'), 'a1': ('a₁ колектора', 0.10, '±10 % відн.'), 'ua': ('UA теплообмінника', 0.15, '±15 % відн.'),
     'eps': ('Ефективність рекуператора', 0.05, '±0,05 абс.'), 'dp': ('Опір повітряного тракту', 0.20, '±20 % відн.'),
     'latent': ('Теплота плавлення PCM', 0.10, '±10 % відн.')}
@@ -9677,6 +10087,32 @@ def stage43_fit_collector(df: pd.DataFrame) -> dict:
     return dict(eta0=c[0], a1=c[1], a2=c[2], se_eta0=se[0], se_a1=se[1], se_a2=se[2], rmse=float(np.sqrt(np.mean(err ** 2))), points=len(d))
 
 
+def stage43_fit_midilli(df: pd.DataFrame) -> dict:
+    """τ та n моделі Midilli (a = 1, b = −0,00205/τ) методом Гаусса — Ньютона."""
+    import numpy as np
+    start = stage43_fit_page(df)
+    d = df[['t_min', 'MR']].apply(pd.to_numeric, errors='coerce').dropna()
+    d = d[(d['t_min'] >= 0) & (d['MR'] <= 1.05)]
+    time_, mr = d['t_min'].to_numpy(float), d['MR'].to_numpy(float)
+    curve = lambda q: np.array([apple_mr(x / np.exp(q[0]), q[1], MATERIALS['apple']['beta']) for x in time_])
+    q, lam = np.array([-np.log(start['k']) / start['n'], start['n']]), 1e-3
+    err = mr - curve(q)
+    for _ in range(100):
+        jac = np.column_stack([(curve(q + s) - curve(q - s)) / 2e-5 for s in (np.array([1e-5, 0.0]), np.array([0.0, 1e-5]))])
+        step = np.linalg.solve(jac.T @ jac + lam * np.eye(2), jac.T @ err)
+        new = q + step
+        new[1] = min(3.0, max(0.2, new[1]))
+        e2 = mr - curve(new)
+        if (e2 ** 2).sum() <= (err ** 2).sum():
+            q, err, lam = new, e2, lam / 5
+            if np.abs(step).max() < 1e-9:
+                break
+        else:
+            lam *= 5
+    tau = float(np.exp(q[0]))
+    return dict(tau_min=tau, n=float(q[1]), k=tau ** -float(q[1]), rmse=float(np.sqrt(np.mean(err ** 2))), points=len(d))
+
+
 def stage43_fit_page(df: pd.DataFrame) -> dict:
     """k та n моделі Page з лінеаризації ln(−ln MR) = ln k + n ln t."""
     miss = [x for x in ('t_min', 'MR') if x not in df]
@@ -9692,8 +10128,8 @@ def stage43_fit_page(df: pd.DataFrame) -> dict:
     return dict(k=float(np.exp(lk)), n=float(n), rmse=float(np.sqrt(np.mean((d['MR'] - fit) ** 2))), points=len(d))
 
 
-STAGE44_COLUMNS = {'moisture_wb_pct': 'Вологість зерна, % w.b.', 'air_in_c': 'T повітря перед продуктом, °C', 'air_out_c': 'T повітря після продукту, °C',
-                   'air_out_rh_pct': 'RH після продукту, %', 'grain_temp_c': 'T зерна, °C', 'water_temp_c': 'T води в баку, °C',
+STAGE44_COLUMNS = {'moisture_wb_pct': 'Вологість продукту, % w.b.', 'air_in_c': 'T повітря перед продуктом, °C', 'air_out_c': 'T повітря після продукту, °C',
+                   'air_out_rh_pct': 'RH після продукту, %', 'grain_temp_c': 'T продукту, °C', 'water_temp_c': 'T води в баку, °C',
                    'pcm_temp_c': 'T PCM, °C', 'pv_kw': 'Потужність ФЕМ, кВт', 'electric_load_kw': 'Електроспоживання, кВт', 'battery_soc_pct': 'SOC АКБ, %'}
 
 
@@ -9780,7 +10216,7 @@ EXPORT_STAGES = (
     ('Етап 20', 'construction_thermal_capacity_summary'), ('Етап 21', 'heat_loss_profile'), ('Етап 22', 'recuperation_profile'),
     ('Етап 23', 'heat_balance_profile'), ('Етап 24', 'stage24_corrected_heat_balance_profile'), ('Етап 25', 'stage25_collector_profile'),
     ('Етап 26', 'stage26_load_profile'), ('Етап 27', 'stage27_design_cfg'), ('Етап 28', 'stage28_sizing_table'), ('Етап 29', 'stage29_verified_profile'),
-    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
+    ('Етапи 30–38', 'stage38_profile'), ('Етап 36', 'stage36_night_table'), ('Дводенний цикл', 'cycle_table'), ('Етап 39', 'stage39_equipment'), ('Етап 40', 'stage40_table'), ('Етап 40: джерела енергії', 'stage40_sources'),
     ('Етап 41', 'stage41_table'), ('Етап 42: оптимізація', 'stage42_table'), ('Етап 42: невизначеність', 'stage42_mc_summary'),
     ('Етап 43', 'stage43_fits'), ('Етапи 44–45', 'stage45_metrics'), ('Етап 45: верифікація', 'stage45_verification'), ('Етап 46', 'stage46_summary_table'))
 
@@ -9888,8 +10324,10 @@ STAGE_FORMULAS = {
         ('30.6', 'перевірка через середній логарифмічний напір і площа', 'ΔT_{лог}=(ΔT_{1}−ΔT_{2})/ln(ΔT_{1}/ΔT_{2}),    A_{HX}=UA/U',
          '$ΔT_{1}$, $ΔT_{2}$ — різниці температур на кінцях HX, К; $U$ — коефіцієнт теплопередачі, Вт/(м²·К).')],
     31: [
-        ('31.1', 'опір зернового шару', 'Δp_{ш}/δ_{ш}=a·v^{2}/ln(1+b·v),    a=2,70·10^{4},    b=8,77',
+        ('31.1', 'опір зернового шару (для пшениці)', 'Δp_{ш}/δ_{ш}=a·v^{2}/ln(1+b·v),    a=2,70·10^{4},    b=8,77',
          '$Δp_{ш}$ — втрата тиску в шарі, Па; $δ_{ш}$ — дійсна товщина шару пшениці, м; $v$ — швидкість повітря, м/с. Область даних: 0,0056–0,203 м/с.'),
+        ('31.1я', 'опір лотка зі скибками (для яблук)', 'Δp_{ш}=ζ_{л}ρv^{2}/2,    ζ_{л}=[0,707(1−f)^{0,5}+1−f]^{2}/f^{2},    f=1−m_{0}/(ρ_{ск}δ_{ск}A_{суш})',
+         '$f$ — частка лотка, не закрита скибками; $ρ_{ск}$ — густина свіжих яблук, кг/м³ (припущення 840); $δ_{ск}$ — товщина скибки, м. Залежність для перфорованої перешкоди — Ідельчик.'),
         ('31.2', 'товщина шару за насипною густиною', 'δ_{ш}=m_{0}/(ρ_{нас}A_{суш})', '$m_{0}$ — маса партії, кг; $A_{суш}$ — площа лотків, м².'),
         ('31.3', 'коефіцієнт тертя', 'λ=0,25/[lg(Δ/(3,7d)+5,74/Re^{0,9})]^{2}', '$Δ$ — шорсткість, м; $d$ — діаметр, м. Для $Re$ < 2300: $λ$ = 64/$Re$.'),
         ('31.4', 'втрата тиску в каналі або трубі', 'Δp=(λL/d+Σζ)ρv^{2}/2', '$L$ — довжина, м; $Σζ$ — сума місцевих опорів.'),
@@ -9913,21 +10351,24 @@ STAGE_FORMULAS = {
         ('35.4', 'режим заряду: узгодження потоків за заявкою', 'Q_{2}k_{2}+Q_{6}k_{6}≥Q_{4}k_{4}+Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{2}$ — теплота колектора; $Q_{6}$ — теплота повітря з довкілля; $Q_{4}$ — накопичена баком; $Q_{9}$ — повернена в довкілля; $Q_{погл}$ — поглинута продуктом; $Q_{втр}$ — втрати.'),
         ('35.5', 'режим розряду: узгодження потоків за заявкою', 'Q_{4}k_{4}+Q_{5}k_{5}+Q_{6}k_{6}≥Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{4}$ — теплота, віддана баком; $Q_{5}$ — теплота ТЕН. У моделі всі $k_{i}$ = 1, теплоту вентилятора й колектора під час розряду враховано окремо.')],
     36: [
-        ('36.1', 'активність води зерна (обернена формула 13.1)', 'a_{w}=r/(1+r),    r=[X/(C_{1}+C_{2}T_{p})]^{C_{3}}', '$a_{w}$ — рівноважна відносна вологість повітря над зерном, частка.'),
+        ('36.1', 'активність води продукту (обернена формула 13.1)', 'a_{w}=r/(1+r),    r=[X/(C_{1}+C_{2}T_{p})]^{C_{3}}', '$a_{w}$ — рівноважна відносна вологість повітря над продуктом, частка. Коефіцієнти $C_{1}$–$C_{3}$ — з етапу 13 для вибраного продукту.'),
         ('36.2', 'вологовміст повітря камери', 'd_{кам}=(β_{з}A_{з}d_{з}+ṁ_{вент}d_{a}+Σβ_{ст}A_{ст}d_{нас,ст})/(β_{з}A_{з}+ṁ_{вент}+Σβ_{ст}A_{ст})', '$β=h/c_{p}$ — коефіцієнт масовіддачі за аналогією Льюїса, кг/(м²·с); стінка входить до сум лише тоді, коли на ній конденсується волога.'),
         ('36.3', 'температура повітря камери', 'T_{кам}=(Q̇_{HX}+h_{з}A_{з}T_{p}+Σh_{ст}A_{ст}T_{ст}+ṁ_{вент}c_{p}T_{a})/(h_{з}A_{з}+Σh_{ст}A_{ст}+ṁ_{вент}c_{p})', '$T_{ст}$ — температура внутрішньої поверхні огородження, °C.'),
         ('36.4', 'запас до конденсації', 'ΔT_{конд}=T_{ст}−T_{dp}(d_{кам})', 'Провітрювання вмикається, якщо $ΔT_{конд}$ менше за заданий запас.'),
         ('36.5', 'маса конденсату', 'Δm_{конд}=β_{ст}A_{ст}max(d_{кам}−d_{нас,ст};0)Δt', '$d_{нас,ст}$ — вологовміст насиченого повітря за температури стінки, кг/кг.'),
-        ('36.6', 'зміна вологості зерна вночі', 'm_{ср}ΔX=−ṁ_{вент}(d_{кам}−d_{a})Δt−Δm_{конд}', 'Додатний $ΔX$ означає регідратацію зерна.')],
+        ('36.6', 'зміна вологості продукту вночі', 'm_{ср}ΔX=−ṁ_{вент}(d_{кам}−d_{a})Δt−Δm_{конд}', 'Додатний $ΔX$ означає регідратацію продукту.')],
     37: [
-        ('37.1', 'тепловий баланс зони зерна', '(C_{p}/Δt)(T_{p}′−T_{p})=ε_{з}ṁ_{a}c_{p,a}(T_{a}−T_{p}′)−ṁ_{вип}h_{fg}(T_{p}′)', '$C_{p}$ — теплоємність зерна в зоні, кДж/К; $T_{p}′$ — температура зерна наприкінці кроку, °C.'),
-        ('37.2', 'ефективність теплообміну повітря із зерном у зоні', 'ε_{з}=1−exp[−h_{p}A_{p}/(ṁ_{a}c_{p,a})]', '$h_{p}$ — за Wakao [8], як на етапі 24; $A_{p}$ — поверхня зерна в зоні, м².'),
+        ('37.1', 'тепловий баланс зони продукту', '(C_{p}/Δt)(T_{p}′−T_{p})=ε_{з}ṁ_{a}c_{p,a}(T_{a}−T_{p}′)−ṁ_{вип}h_{fg}(T_{p}′)', '$C_{p}$ — теплоємність продукту в зоні, кДж/К; $T_{p}′$ — температура продукту наприкінці кроку, °C.'),
+        ('37.2', 'ефективність теплообміну повітря з продуктом у зоні', 'ε_{з}=1−exp[−h_{p}A_{p}/(ṁ_{a}c_{p,a})]', '$h_{p}$ — за Wakao [8], як на етапі 24; $A_{p}$ — поверхня продукту в зоні, м². Для скибок яблук $h_{p}$ — як для плоскої поверхні, $A_{p}=A_{ск}$.'),
+        ('37.2я', 'межа зовнішнього масообміну (для яблук)', 'ṁ_{вип}≤(h_{ск}/c_{p,a})A_{ск}(d_{пов}−d_{a}),    A_{ск}=2m_{0}/(ρ_{ск}δ_{ск})', '$h_{ск}$ — тепловіддача плоскої скибки, Вт/(м²·К); $d_{пов}$ — вологовміст повітря біля поверхні за її температури й активності води; $A_{ск}$ — дві поверхні скибок, м².'),
         ('37.3', 'умова насичення', 'd_{вих}≤d_{нас}(T_{вих})', 'Якщо повітря насичується, випаровування в зоні зменшується.'),
-        ('37.4', 'критерій збіжності', '|T_{вих}^{(j+1)}−T_{вих}^{(j)}|<0,01 К', 'Ітерація зв’язує вихід камери, рекуператор, HX, стінку та зерно.')],
+        ('37.4', 'критерій збіжності', '|T_{вих}^{(j+1)}−T_{вих}^{(j)}|<0,01 К', 'Ітерація зв’язує вихід камери, рекуператор, HX, стінку та продукт.')],
     38: [
         ('38.1', 'баланс бака', 'ΔU_{бак}=E_{кол}+E_{ТЕН}−E_{HX}−E_{втр,бак}', '$U_{бак}$ — внутрішня енергія води й PCM.'),
         ('38.2', 'баланс камери', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}', '$H_{пов}$ — ентальпія потоку повітря з водяною парою.'),
-        ('38.3', 'баланс шини постійного струму', 'E_{ФЕМ}+E_{дефіцит}=E_{нав}+E_{надл}+E_{втр,АКБ}+ΔE_{АКБ}', '$E_{надл}$ — невикористана енергія ФЕМ.')],
+        ('38.3', 'баланс шини постійного струму', 'E_{ФЕМ}+E_{дефіцит}=E_{нав}+E_{надл}+E_{втр,АКБ}+ΔE_{АКБ}', '$E_{надл}$ — невикористана енергія ФЕМ.'),
+        ('38.4', 'дводенний цикл: зміна партії', 'X_{ср}≤X_{к}  →  N=N+1,  X=X_{0},  T_{p}=T_{a}', '$N$ — кількість висушених партій. Нова партія починає сохнути після перезавантаження тривалістю $τ_{зав}$.'),
+        ('38.5', 'дводенний цикл: баланс камери зі зміною партій', 'ΔH_{прод}=E_{HX}+E_{вент}+H_{пов,вх}−H_{пов,вих}−E_{кам→стінка}+Σ(H_{нова}−H_{суха})', '$H_{нова}$, $H_{суха}$ — ентальпія завантаженого вологого та вивантаженого сухого продукту.')],
     39: [
         ('39.1', 'умова достатності бака', 'τ_{очік}=0  і  1−E_{HX}/E_{потр}≤δ', '$τ_{очік}$ — час, коли сушіння чекає на теплоту; $δ$ — допустима частка непокритої потреби. Береться найменша енергоємність, що виконує умову за розрахункової погоди.'),
         ('39.2', 'потужність ТЕН', 'P_{ТЕН}≥k_{ТЕН}E_{потр}/τ_{вип}', '$k_{ТЕН}$ — частка потреби партії; $τ_{вип}$ — випередження, год.')],
@@ -9949,7 +10390,8 @@ STAGE_FORMULAS = {
         ('42.3', 'чутливість', 'Δy_{i}=y(x_{i}±u_{i})−y(x_{i})', '$u_{i}$ — прийнята невизначеність вихідної величини; обладнання незмінне.')],
     43: [
         ('43.1', 'параметри колектора з досліду', 'q̇_{u}=η_{0}G−a_{1}(T_{m}−T_{a})−a_{2}(T_{m}−T_{a})^{2}', 'Найменші квадрати за виміряними $G$, $T_{m}$, $T_{a}$, $q̇_{u}$.'),
-        ('43.2', 'параметри моделі Page з досліду', 'ln(−ln MR)=ln k+n·ln t', '$MR$ — безрозмірна вологість; $t$ — час, хв.')],
+        ('43.2', 'параметри моделі Page з досліду', 'ln(−ln MR)=ln k+n·ln t', '$MR$ — безрозмірна вологість; $t$ — час, хв. Для пшениці.'),
+        ('43.2я', 'параметри моделі Midilli з досліду (для яблук)', 'MR=exp[−(t/τ)^{n}]−0,00205·t/τ', 'Найменші квадрати за $τ$ і $n$; $k=τ^{−n}$.')],
     44: [],
     45: [
         ('45.1', 'середнє зміщення та середньоквадратична похибка', 'MBE=Σ(y_{м}−y_{д})/N,    RMSE=[Σ(y_{м}−y_{д})^{2}/N]^{1/2}', '$y_{м}$, $y_{д}$ — значення моделі та досліду в той самий момент часу.'),
@@ -9985,8 +10427,8 @@ STAGE43_PROGRAM = [
     ('Тепловий акумулятор', 'T води на кількох висотах, T PCM, T повітря, теплота заряду й розряду', 'UA бака, UA вода–PCM, теплота плавлення (етапи 27–29)'),
     ('Теплообмінник', 'T і витрати води та повітря на вході й виході, перепади тиску', 'UA та опір HX (етапи 30–31)'),
     ('Рекуператор', 'T та RH обох потоків на вході й виході, перепади тиску', 'Ефективність рекуперації, опір (етапи 22, 31)'),
-    ('Зерновий шар і тракт', 'v, перепад тиску на лотку й на всьому тракті', 'Опір шару та мережі, потужність вентилятора (етап 31)'),
-    ('Кінетика сушіння', 'Маса зразка в часі за сталих T, RH, v, починаючи з 20 % w.b.', 'k, n моделі Page (етап 12)'),
+    ('Шар продукту і тракт', 'v, перепад тиску на лотку й на всьому тракті', 'Опір шару та мережі, потужність вентилятора (етап 31)'),
+    ('Кінетика сушіння', 'Маса зразка в часі за сталих T, RH, v, починаючи з початкової вологості продукту', 'k, n кінетичної моделі (етап 12)'),
     ('ФЕМ та АКБ', 'G, T модуля, струм і напруга ФЕМ, АКБ і навантажень', 'γ, NOCT, ККД АКБ (етапи 32–34)'),
     ('Огородження камери', 'T внутрішньої та зовнішньої поверхонь, T і RH повітря вночі', 'h, точка роси, конденсація (етапи 21, 36)'),
 ]
@@ -9999,7 +10441,7 @@ def stage46_summary(b, d, s, ex) -> pd.DataFrame:
     rows = [
         ('Режим', 'Швидкість повітря, м/с', d['v'], 2), ('Режим', 'Витрата повітря, м³/год', d['aero']['flow_m3_h'], 0), ('Режим', 'Температура сушіння, °C', d['tdry'], 0),
         ('Режим', 'Тривалість сушіння, год', s['drying_hours'], 2), ('Режим', 'Кінцева вологість, % w.b.', s['final_moisture_wb_pct'], 2),
-        ('Режим', 'Різниця вологості шарів, % w.b.', s['moisture_spread_pct'], 2), ('Режим', 'Найвища температура зерна, °C', s['max_grain_temp_c'], 1),
+        ('Режим', 'Різниця вологості шарів, % w.b.', s['moisture_spread_pct'], 2), ('Режим', 'Найвища температура продукту, °C', s['max_grain_temp_c'], 1),
         ('Обладнання', 'Площа колектора, м²', d['area'], 0), ('Обладнання', 'Внутрішній об’єм бака, л', d['tank']['tank_internal_volume_m3'] * 1000, 0),
         ('Обладнання', 'Вода в баку, л', d['vw'] * 1000, 0), ('Обладнання', 'PCM, кг', d['mpcm'], 0), ('Обладнання', 'UA теплообмінника, Вт/К', d['hx']['ua_w_k'], 0),
         ('Обладнання', 'Вентилятор, Вт', d['aero']['fan_w'], 0), ('Обладнання', 'ФЕМ, Вт', d['pv_kwp'] * 1000, 0), ('Обладнання', 'АКБ, кВт·год', d['bat_kwh'], 2), ('Обладнання', 'ТЕН, Вт', d['ten_kw'] * 1000, 0),
@@ -10021,7 +10463,7 @@ st.set_page_config(
 st.title("Модель комплексної сонячної сушарки")
 st.caption(
     "Етапи 1–46: вихідні дані, масовий баланс, режими, "
-    "погодні дані, психрометрія, геометрія, кінетика Page, "
+    "погодні дані, психрометрія, геометрія, кінетика сушіння, "
     "рівноважна вологість, тепло- і масообмін сушильної камери, "
     "сонячний колектор, нічна теплова потреба, підбір і перевірка акумулятора вода + PCM, "
     "теплообмінник, електрична частина, автоматичне керування, показники, ексергія, оптимізація та валідація."
@@ -10029,12 +10471,12 @@ st.caption(
 
 try:
     sheet_url = get_products_sheet_url()
-    products = load_products(sheet_url)
+    products = apply_product_reference(load_products(sheet_url))
 except Exception as exc:
     st.error(str(exc))
     st.stop()
 
-tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector, tab_storage_load, tab_storage_material, tab_storage_sizing, tab_storage_verification, tab_heat_exchanger, tab_electric, tab_coupled_system, tab_equipment, tab_indicators, tab_optimization, tab_validation, tab_final, tab_export = st.tabs(
+tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, tab_kinetics, tab_equilibrium, tab_heat_mass, tab_coupled, tab_performance, tab_air_heating, tab_evaporation, tab_product_heating, tab_construction_heating, tab_heat_losses, tab_recuperation, tab_heat_balance, tab_dynamic_closure, tab_solar_collector, tab_storage_load, tab_storage_material, tab_storage_sizing, tab_storage_verification, tab_heat_exchanger, tab_electric, tab_coupled_system, tab_equipment, tab_indicators, tab_optimization, tab_validation, tab_final, tab_export, tab_cycle = st.tabs(
     [
         "1. Продукт",
         "2. Тривалість і режими",
@@ -10069,12 +10511,39 @@ tab_product, tab_process, tab_weather, tab_psychro, tab_removal, tab_geometry, t
         "31. Експеримент і валідація",
         "32. Підсумок",
         "33. Експорт усіх результатів",
+        "34. Дводенний цикл",
     ]
 )
 
 # ---------------------------------------------------------------------
 # 1. ПРОДУКТ
 # ---------------------------------------------------------------------
+PRODUCT_WIDGET_DEFAULTS = {
+    'wheat': {'initial_mass_kg': 30.0, 'layer_thickness_geometry_m': 0.030, 'stage14_air_velocity_m_s': 0.50, 's36_night_dry': False,
+              's42_spread': 2.0, 'p30_design_sun': 0.5},
+    'apple': {'initial_mass_kg': 10.0, 'layer_thickness_geometry_m': 0.005, 'stage14_air_velocity_m_s': 0.15, 's36_night_dry': False,
+              's42_spread': 7.0, 'p30_design_sun': 0.8},
+}
+PRODUCT_STATE_PREFIXES = ('stage14_', 'stage15_mass', 'stage19_', 'stage24_', 'stage26_', 'stage27_', 'stage28_', 'stage29_', 'stage3', 'stage4', 's30_share', 's42_',
+                          'coupled_', 'product_heating', 'evaporation_', 'drying_performance', 'heat_balance', 'heat_loss', 'heat_mass', 'recuperation_',
+                          'air_heating', 'equilibrium_', 'required_moisture', 'cycle_', 'export_zip')
+
+
+def product_changed():
+    """Новий продукт: прибрати результати попереднього й поставити початкові значення полів."""
+    for name in list(st.session_state.keys()):
+        if str(name).startswith(PRODUCT_STATE_PREFIXES):
+            del st.session_state[name]
+    row = products.loc[products['product_name_uk'] == st.session_state['selected_product']].iloc[0]
+    values = dict(PRODUCT_WIDGET_DEFAULTS[material_key(row)])
+    for name, column in (('layer_thickness_geometry_m', 'layer_thickness_m'), ('stage14_air_velocity_m_s', 'recommended_air_velocity_m_s')):
+        given = pd.to_numeric(pd.Series([row.get(column)]), errors='coerce').iloc[0]
+        if pd.notna(given) and given > 0:
+            values[name] = float(given)
+    values['s42_t'] = [float(row['target_drying_temp_c'])]
+    st.session_state.update(values)
+
+
 with tab_product:
     st.subheader("Етапи 1–5. Вихідні дані продукту")
 
@@ -10085,6 +10554,7 @@ with tab_product:
             "Продукт",
             products["product_name_uk"].tolist(),
             key="selected_product",
+            on_change=product_changed,
         )
 
     with col2:
@@ -10101,7 +10571,15 @@ with tab_product:
         products["product_name_uk"] == selected_name
     ].iloc[0]
 
-    if str(product["data_status"]).strip().lower() not in {
+    MAT.clear()
+    MAT.update(MATERIALS[material_key(product)])
+    if MAT['key'] == 'wheat' and 'пшен' not in str(product["product_name_uk"]).lower():
+        st.error('Для цього продукту в моделі немає кінетики сушіння. Далі використано формули пшениці, тому результати непридатні.')
+
+    if MAT['key'] == 'apple' and str(product["data_status"]).strip().lower() == 'за літературою':
+        st.info('Дані яблук уточнено за статтями й задано в програмі: 45 °C, скибки 5 мм, модель Midilli. Щоб узяти значення з Google Sheets, '
+                'постав у рядку яблук статус «перевірено».')
+    elif str(product["data_status"]).strip().lower() not in {
         "перевірено",
         "verified",
     }:
@@ -11111,13 +11589,15 @@ with tab_geometry:
 
     with l1:
         layer_thickness_m = st.number_input(
-            "Товщина шару продукту на лотку, м",
+            "Товщина шару продукту на лотку, м" if MAT['key'] == 'wheat' else "Товщина скибки, м",
             min_value=0.001,
             value=float(default_layer_thickness_m),
             step=0.005,
             format="%.3f",
             key="layer_thickness_geometry_m",
         )
+        if MAT['key'] == 'apple':
+            MAT['slice_mm'] = 1000.0 * float(layer_thickness_m)
 
     with l2:
         tray_pitch_m = st.number_input(
@@ -11128,6 +11608,15 @@ with tab_geometry:
             format="%.3f",
             key="tray_pitch_m",
         )
+
+    if MAT['key'] == 'apple':
+        cover11 = float(initial_mass_kg) / (MAT['rho'] * float(layer_thickness_m) * float(tray_count) * float(tray_length_m) * float(tray_width_m))
+        limit11 = 0.90 * float(initial_mass_kg) / cover11
+        (st.error if cover11 > 0.90 else st.info)(
+            f"Скибки лежать в один шар і закривають {100 * cover11:.0f} % площі лотків (не більше 90 %). На ці лотки вміщується до {limit11:.1f} кг яблук. "
+            'Густина свіжих яблук 840 кг/м³ — припущення.')
+        if not 2.0 <= MAT['slice_mm'] <= 6.0:
+            st.warning('Товщина скибки поза дослідами 2–6 мм: час сушіння є екстраполяцією.')
 
     reference_bulk_density = None
 
@@ -11345,51 +11834,89 @@ with tab_kinetics:
         "Етап 12. Вибір і обґрунтування кінетичної моделі сушіння"
     )
 
-    st.info(
-        "Для пшениці cv. 'Pionier' використовується узагальнена "
-        "модель Page за Ramaj et al. (2021). Показник n є сталим, "
-        "а коефіцієнт k визначається через температуру, відносну "
-        "вологість і швидкість сушильного агента."
-    )
+    if MAT['key'] == 'apple':
+        st.info('Для яблук використано модель Midilli et al. за дослідами Meisami-asl, Rafiee et al. (2009), сорт Golab. Модель Page із коефіцієнтами пшениці для яблук не застосовується.')
+        st.markdown('#### Прийнята модель')
+        st.markdown('**Формула 12.1я — модель Midilli et al.**')
+        st.latex(r'MR=a\exp\left(-k\,t^n\right)+b\,t')
+        st.markdown('**Формула 12.2я — безрозмірне відношення вологовмісту**')
+        st.latex(r'MR=\frac{X-X_{\mathrm{e}}}{X_0-X_{\mathrm{e}}}')
+        st.markdown('**Формула 12.3я — узагальнена форма для змінних умов**')
+        st.latex(r'MR=\exp\left[-\left(t/\tau\right)^n\right]-0{,}00205\,t/\tau,\qquad a=1,\quad k=\tau^{-n},\quad b=-0{,}00205/\tau')
+        st.markdown('**Формула 12.4я — характерний час сушіння, хв**')
+        st.latex(r'\tau=148{,}5\,\exp\left[\frac{26260}{8{,}314}\left(\frac{1}{T+273{,}15}-\frac{1}{323{,}15}\right)\right]v^{-0{,}091}\left(\frac{\delta}{5}\right)^{1{,}054}\left[\max\left(1;\frac{RH}{20}\right)\right]^{0{,}53}')
+        st.markdown('**Формула 12.5я — показник n**')
+        st.latex(r'n=1{,}023-0{,}122\ln\frac{\delta}{5}+0{,}0489\,\frac{T-50}{10}')
+        st.caption('Позначення: t — час, хв; T — температура повітря, °C; v — швидкість повітря, м/с; δ — початкова товщина скибки, мм; RH — відносна вологість повітря, %; '
+                   'X, X₀, Xₑ — поточний, початковий і рівноважний вологовміст, кг води/кг сухої речовини.')
+        st.markdown('#### Звідки коефіцієнти')
+        st.dataframe(pd.DataFrame([
+            ('Структура моделі', 'Midilli et al. — найкраща з 14 моделей', 'Meisami-asl, Rafiee et al., 2009, CIGR Ejournal, XI, 1185'),
+            ('Вплив T, v, δ', 'Власна регресія за 45 наборами констант: R² = 0,991, RMSE = 0,026; час до MR = 0,1 — середня похибка 6 %, найбільша 19 %', 'Там само, табл. 4 (40–80 °C; 0,5–2 м/с; 2, 4, 6 мм)'),
+            ('Вплив RH', 'Власна регресія за 12 наборами констант: τ ~ RH^0,53, R² = 0,983', 'Toujani et al., 2012, J. Food Sci. Eng., 2, 314–325, табл. 6 (RH 20–40 %)'),
+            ('Коефіцієнт a', 'a = 1 з умови MR(0) = 1; у дослідах 0,97–1,01', 'Meisami-asl, Rafiee et al., 2009'),
+        ], columns=['Складник', 'Що прийнято', 'Джерело']), use_container_width=True, hide_index=True)
+        st.markdown('#### Незалежна перевірка')
+        st.dataframe(pd.DataFrame([
+            ('Royen et al., 2020: 6 мм, 40 °C, 0,6 м/с, до 20 % w.b.', '13,3 год', '14,1 год'),
+            ('Royen et al., 2020: 6 мм, 45 °C, 0,6 м/с, до 20 % w.b.', '11,1 год', '11,7 год'),
+            ('Royen et al., 2020: 6 мм, 50 °C, 0,6 м/с, до 20 % w.b.', '9,0 год', '9,8 год'),
+            ('Beigi, 2016: 4 мм, 50 °C, 1 м/с, до 10 % w.b.', '3,8 год', '6,5 год'),
+            ('Енергія активації: Toujani et al., 2012; Dajbych et al., 2026', '24–36 кДж/моль', '26,3 кДж/моль'),
+        ], columns=['Дослід', 'Виміряно', 'Модель']), use_container_width=True, hide_index=True)
+        st.warning('Різні сорти сохнуть з різною швидкістю: у Beigi (2016) яблука висохли в 1,7 раза швидше за розрахунок. Час у моделі ближчий до повільнішого випадку. '
+                   'RH у дослідах Golab не наведено, тому вплив RH враховано лише вище 20 % (припущення). Нижче 40 °C і 0,5 м/с значення є екстраполяцією.')
+        st.session_state['kinetic_model_definition'] = {
+            'model_name': 'Midilli et al.', 'model_equation': 'MR = exp(-(t/tau)**n) - 0.00205*t/tau', 'moisture_ratio_equation': 'MR = (X - Xe) / (X0 - Xe)',
+            'k_equation': 'k = tau**(-n); tau = 148.5*exp(26260/8.314*(1/(T+273.15)-1/323.15))*v**(-0.091)*(d/5)**1.054*max(1, RH/20)**0.53',
+            'n': 'n = 1.023 - 0.122*ln(d/5) + 0.0489*(T-50)/10', 'equilibrium_moisture_Xe': 'Modified Oswin, stage 13 (Toujani et al., 2012)',
+            'parameter_status': 'Regression on Meisami-asl, Rafiee et al. (2009), Table 4.'}
+    else:
+        st.info(
+            "Для пшениці cv. 'Pionier' використовується узагальнена "
+            "модель Page за Ramaj et al. (2021). Показник n є сталим, "
+            "а коефіцієнт k визначається через температуру, відносну "
+            "вологість і швидкість сушильного агента."
+        )
 
-    st.markdown("#### Прийнята модель")
+        st.markdown("#### Прийнята модель")
 
-    st.success(
-        "Для базової моделі сушіння зерна пшениці приймається "
-        "напівемпірична модель Page."
-    )
+        st.success(
+            "Для базової моделі сушіння зерна пшениці приймається "
+            "напівемпірична модель Page."
+        )
 
-    st.markdown("**Формула 12.1 — рівняння Page**")
+        st.markdown("**Формула 12.1 — рівняння Page**")
 
-    st.latex(
-        r"MR=\exp\left(-k\,t^n\right)"
-    )
+        st.latex(
+            r"MR=\exp\left(-k\,t^n\right)"
+        )
 
-    st.markdown("**Формула 12.2 — безрозмірне відношення вологовмісту**")
+        st.markdown("**Формула 12.2 — безрозмірне відношення вологовмісту**")
 
-    st.latex(
-        r"MR="
-        r"\frac{X-X_{\mathrm{e}}}"
-        r"{X_0-X_{\mathrm{e}}}"
-    )
+        st.latex(
+            r"MR="
+            r"\frac{X-X_{\mathrm{e}}}"
+            r"{X_0-X_{\mathrm{e}}}"
+        )
 
-    st.markdown("**Формула 12.3 — коефіцієнт швидкості сушіння Page**")
+        st.markdown("**Формула 12.3 — коефіцієнт швидкості сушіння Page**")
 
-    st.latex(
-        r"k=2.8\cdot10^{-3}"
-        r"\exp(0.059T)"
-        r"RH^{-0.139}"
-        r"v^{0.025}"
-    )
+        st.latex(
+            r"k=2.8\cdot10^{-3}"
+            r"\exp(0.059T)"
+            r"RH^{-0.139}"
+            r"v^{0.025}"
+        )
 
-    st.markdown("**Формула 12.4 — показник ступеня Page**")
+        st.markdown("**Формула 12.4 — показник ступеня Page**")
 
-    st.latex(r"n=0.784")
+        st.latex(r"n=0.784")
 
-    st.markdown("де:")
+        st.markdown("де:")
 
-    st.markdown(
-        r"""
+        st.markdown(
+            r"""
 - \(MR\) — безрозмірне відношення вологовмісту;
 - \(X\) — поточний вологовміст продукту на сухій основі, кг води/кг сухої речовини;
 - \(X_0\) — початковий вологовміст продукту на сухій основі, кг води/кг сухої речовини;
@@ -11398,138 +11925,138 @@ with tab_kinetics:
 - \(k\) — коефіцієнт швидкості сушіння;
 - \(n\) — безрозмірний показник моделі Page.
         """
-    )
+        )
 
-    st.markdown("#### Чому вибрано модель Page")
+        st.markdown("#### Чому вибрано модель Page")
 
-    justification = pd.DataFrame(
-        {
-            "Джерело": [
-                (
-                    "Ramaj et al., 2021, "
-                    "Drying Kinetics of Wheat "
-                    "(Triticum aestivum L., cv. 'Pionier')"
-                ),
-                (
-                    "Goneli et al., 2007, "
-                    "Mathematical Modelling of Thin-Layer "
-                    "Drying Kinetics of Wheat"
-                ),
-            ],
-            "Умови дослідження": [
-                (
-                    "T = 10–50 °C; RH = 20–60 %; "
-                    "v = 0,15–1,00 м/с"
-                ),
-                (
-                    "T = 35–55 °C; RH ≈ 55 %"
-                ),
-            ],
-            "Висновок щодо моделі": [
-                (
-                    "Page показала сприятливу точність опису "
-                    "експериментальних кривих сушіння пшениці."
-                ),
-                (
-                    "Серед досліджених тонкошарових моделей "
-                    "найкраще узгодження отримано для Page."
-                ),
-            ],
+        justification = pd.DataFrame(
+            {
+                "Джерело": [
+                    (
+                        "Ramaj et al., 2021, "
+                        "Drying Kinetics of Wheat "
+                        "(Triticum aestivum L., cv. 'Pionier')"
+                    ),
+                    (
+                        "Goneli et al., 2007, "
+                        "Mathematical Modelling of Thin-Layer "
+                        "Drying Kinetics of Wheat"
+                    ),
+                ],
+                "Умови дослідження": [
+                    (
+                        "T = 10–50 °C; RH = 20–60 %; "
+                        "v = 0,15–1,00 м/с"
+                    ),
+                    (
+                        "T = 35–55 °C; RH ≈ 55 %"
+                    ),
+                ],
+                "Висновок щодо моделі": [
+                    (
+                        "Page показала сприятливу точність опису "
+                        "експериментальних кривих сушіння пшениці."
+                    ),
+                    (
+                        "Серед досліджених тонкошарових моделей "
+                        "найкраще узгодження отримано для Page."
+                    ),
+                ],
+            }
+        )
+
+        st.dataframe(
+            justification,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.caption(
+            "Робочий температурний діапазон нашої моделі 35–45 °C "
+            "потрапляє в межі температур, досліджених у наведених "
+            "роботах. Це обґрунтовує вибір структури моделі Page, "
+            "але не автоматичне перенесення її числових коефіцієнтів."
+        )
+
+        st.markdown("#### Статус параметрів моделі")
+
+        parameter_status = pd.DataFrame(
+            {
+                "Параметр": [
+                    "X₀",
+                    "Xₑ",
+                    "k",
+                    "n",
+                ],
+                "Статус": [
+                    (
+                        "Визначається з початкової вологості продукту "
+                        "у пунктах 3–4"
+                    ),
+                    (
+                        "Буде визначено на наступному етапі "
+                        "як функцію температури та відносної вологості"
+                    ),
+                    (
+                        "Визначається за узагальненою залежністю "
+                        "Ramaj et al.: k=f(T, RH, v)"
+                    ),
+                    (
+                        "Для узагальненої моделі прийнято n=0,784 "
+                        "за Ramaj et al. (2021)"
+                    ),
+                ],
+            }
+        )
+
+        st.dataframe(
+            parameter_status,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        # Зберігаємо вибрану структуру моделі для наступних етапів.
+        kinetic_model_definition = {
+            "model_name": "Page",
+            "model_equation": "MR = exp(-k * t**n)",
+            "moisture_ratio_equation": (
+                "MR = (X - Xe) / (X0 - Xe)"
+            ),
+            "k_equation": (
+                "k = 2.8e-3 * exp(0.059*T) * "
+                "RH**(-0.139) * v**0.025"
+            ),
+            "n": 0.784,
+            "equilibrium_moisture_Xe": (
+                "Modified Oswin, calculated in stage 13"
+            ),
+            "parameter_status": (
+                "Generalized Page model from Ramaj et al. (2021)."
+            ),
         }
-    )
 
-    st.dataframe(
-        justification,
-        use_container_width=True,
-        hide_index=True,
-    )
+        st.session_state["kinetic_model_definition"] = (
+            kinetic_model_definition
+        )
 
-    st.caption(
-        "Робочий температурний діапазон нашої моделі 35–45 °C "
-        "потрапляє в межі температур, досліджених у наведених "
-        "роботах. Це обґрунтовує вибір структури моделі Page, "
-        "але не автоматичне перенесення її числових коефіцієнтів."
-    )
+        st.markdown("#### Умови застосування моделі Page")
 
-    st.markdown("#### Статус параметрів моделі")
+        st.write(
+            "Фактична крива сушіння формується після визначення "
+            "рівноважного вологовмісту "
+            r"$X_{\mathrm{e}}$ та параметризації "
+            r"$k$ і $n$ для відповідних умов сушіння."
+        )
 
-    parameter_status = pd.DataFrame(
-        {
-            "Параметр": [
-                "X₀",
-                "Xₑ",
-                "k",
-                "n",
-            ],
-            "Статус": [
-                (
-                    "Визначається з початкової вологості продукту "
-                    "у пунктах 3–4"
-                ),
-                (
-                    "Буде визначено на наступному етапі "
-                    "як функцію температури та відносної вологості"
-                ),
-                (
-                    "Визначається за узагальненою залежністю "
-                    "Ramaj et al.: k=f(T, RH, v)"
-                ),
-                (
-                    "Для узагальненої моделі прийнято n=0,784 "
-                    "за Ramaj et al. (2021)"
-                ),
-            ],
-        }
-    )
-
-    st.dataframe(
-        parameter_status,
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    # Зберігаємо вибрану структуру моделі для наступних етапів.
-    kinetic_model_definition = {
-        "model_name": "Page",
-        "model_equation": "MR = exp(-k * t**n)",
-        "moisture_ratio_equation": (
-            "MR = (X - Xe) / (X0 - Xe)"
-        ),
-        "k_equation": (
-            "k = 2.8e-3 * exp(0.059*T) * "
-            "RH**(-0.139) * v**0.025"
-        ),
-        "n": 0.784,
-        "equilibrium_moisture_Xe": (
-            "Modified Oswin, calculated in stage 13"
-        ),
-        "parameter_status": (
-            "Generalized Page model from Ramaj et al. (2021)."
-        ),
-    }
-
-    st.session_state["kinetic_model_definition"] = (
-        kinetic_model_definition
-    )
-
-    st.markdown("#### Умови застосування моделі Page")
-
-    st.write(
-        "Фактична крива сушіння формується після визначення "
-        "рівноважного вологовмісту "
-        r"$X_{\mathrm{e}}$ та параметризації "
-        r"$k$ і $n$ для відповідних умов сушіння."
-    )
-
-    st.warning(
-        "Експериментально валідованою для Page є область "
-        "T=10–50 °C, RH=20–60 %, v=0,15–1,00 м/с, "
-        "початковий вологовміст зерна 0,282±0,015 кг/кг (≈22 % w.b.). "
-        "У програмі значення k при виході RH за 20–60 % "
-        "може бути обчислено як екстраполяція, але такі "
-        "інтервали маркуються окремо і не вважаються "
-        "експериментально валідованими."
-    )
+        st.warning(
+            "Експериментально валідованою для Page є область "
+            "T=10–50 °C, RH=20–60 %, v=0,15–1,00 м/с, "
+            "початковий вологовміст зерна 0,282±0,015 кг/кг (≈22 % w.b.). "
+            "У програмі значення k при виході RH за 20–60 % "
+            "може бути обчислено як екстраполяція, але такі "
+            "інтервали маркуються окремо і не вважаються "
+            "експериментально валідованими."
+        )
 
 # ---------------------------------------------------------------------
 # 8. РІВНОВАЖНА ВОЛОГІСТЬ ПШЕНИЦІ
@@ -11539,28 +12066,36 @@ with tab_equilibrium:
         "Етап 13. Визначення рівноважної вологості продукту"
     )
 
-    st.info(
-        "Для узгодженості з вибраною моделлю Page використовується "
-        "та сама експериментальна робота Ramaj et al. (2021). "
-        "Автори визначили рівноважний вологовміст пшениці сорту "
-        "Pionier експериментально та апроксимували його моделлю "
-        "Modified Oswin."
-    )
+    if MAT['key'] == 'apple':
+        st.info('Для яблук рівноважну вологість узято з ізотерм десорбції Toujani et al. (2012), сорт Golden Delicious, 40–70 °C, активність води 0,05–0,89.')
+        st.markdown('#### Модель Modified Oswin')
+        st.markdown('**Формула 13.1я — рівноважний вологовміст яблук**')
+        st.latex(r'X_{\mathrm{eq}}=\left(C_1+C_2T\right)\left(\frac{\varphi/100}{1-\varphi/100}\right)^{1/C_3},\qquad C_1=0{,}1928,\quad C_2=-1{,}920\cdot10^{-3}\;^\circ\mathrm{C}^{-1},\quad C_3=1{,}397')
+        st.caption('Коефіцієнти — власна регресія за кривими Peleg із табл. 4 цієї статті: R² = 0,980, RMSE = 0,013 кг/кг. Для φ < 20 % формула занижує Xeq на 0,01–0,03 кг/кг. '
+                   'Нижче 40 °C значення є екстраполяцією. T — температура повітря, °C; φ — відносна вологість, %.')
+    else:
+        st.info(
+            "Для узгодженості з вибраною моделлю Page використовується "
+            "та сама експериментальна робота Ramaj et al. (2021). "
+            "Автори визначили рівноважний вологовміст пшениці сорту "
+            "Pionier експериментально та апроксимували його моделлю "
+            "Modified Oswin."
+        )
 
-    st.markdown("#### Модель Modified Oswin")
+        st.markdown("#### Модель Modified Oswin")
 
-    st.markdown("**Формула 13.1 — рівноважний вологовміст пшениці**")
+        st.markdown("**Формула 13.1 — рівноважний вологовміст пшениці**")
 
-    st.latex(
-        r"X_{\mathrm{eq}}="
-        r"\left(C_1+C_2T\right)"
-        r"\left("
-        r"\frac{\varphi/100}{1-\varphi/100}"
-        r"\right)^{1/C_3}"
-    )
+        st.latex(
+            r"X_{\mathrm{eq}}="
+            r"\left(C_1+C_2T\right)"
+            r"\left("
+            r"\frac{\varphi/100}{1-\varphi/100}"
+            r"\right)^{1/C_3}"
+        )
 
-    st.markdown(
-        r"""
+        st.markdown(
+            r"""
 де:
 
 - \(X_{\mathrm{eq}}\) — рівноважний вологовміст пшениці на сухій основі, кг води/кг сухої речовини;
@@ -11570,13 +12105,13 @@ with tab_equilibrium:
 - \(C_2=-6{,}460\cdot10^{-4}\;^\circ\mathrm{C}^{-1}\);
 - \(C_3=2{,}944\).
         """
-    )
+        )
 
-    st.caption(
-        "Діапазон експериментальної валідації Ramaj et al. (2021): "
-        "10–50 °C та 5,7–86,8 % RH. За межами цього діапазону "
-        "програма не виконує екстраполяцію."
-    )
+        st.caption(
+            "Діапазон експериментальної валідації Ramaj et al. (2021): "
+            "10–50 °C та 5,7–86,8 % RH. За межами цього діапазону "
+            "програма не виконує екстраполяцію."
+        )
 
     if "psychro_model" not in st.session_state:
         st.warning(
@@ -11757,10 +12292,10 @@ with tab_equilibrium:
             )
 
             st.warning(
-                "Xeq не є фактичною вологістю зерна. Це рівноважне "
-                "значення, до якого зерно прагне за тривалого контакту "
+                "Xeq не є фактичною вологістю продукту. Це рівноважне "
+                "значення, до якого продукт прагне за тривалого контакту "
                 "з повітрям за відповідних T і RH. Фактична зміна "
-                "вологовмісту визначатиметься кінетичною моделлю Page."
+                "вологовмісту визначатиметься кінетичною моделлю."
             )
 
             st.download_button(
@@ -11834,8 +12369,11 @@ with tab_heat_mass:
         r"\frac{\partial X}{\partial t}"
     )
 
-    st.markdown("**Формула 14.4 — зміна вологовмісту продукту за Page**")
+    st.markdown("**Формула 14.4 — зміна вологовмісту продукту за кінетичною моделлю**")
 
+    if MAT['key'] == 'apple':
+        st.latex(r"\frac{\partial X}{\partial t}=\left(X_0-X_{\mathrm{eq}}\right)\left[-nk\,t_{\mathrm{eff}}^{\,n-1}e^{-k\,t_{\mathrm{eff}}^{\,n}}+b\right]")
+        st.caption('Для яблук — похідна моделі Midilli (формули 12.1я–12.5я). Для пшениці за моделлю Page вираз інший:')
     st.latex(
         r"\frac{\partial X}{\partial t}"
         r"=-nk\,t_{\mathrm{eff}}^{\,n-1}"
@@ -11866,24 +12404,32 @@ with tab_heat_mass:
         """
     )
 
-    st.markdown("#### Параметри Page для поточних умов")
+    if MAT['key'] == 'apple':
+        st.markdown('#### Параметри Midilli для поточних умов')
+        st.write('Характерний час τ і показник n визначаються на кожному інтервалі за формулами 12.4я–12.5я. Поза 40–80 °C, RH до 40 %, 0,5–2 м/с і 2–6 мм значення позначаються як екстраполяція.')
+        st.markdown('**Формула 14.6я — межа зовнішнього масообміну**')
+        st.latex(r'\dot m_{\mathrm{вип}}\le\frac{h_{\mathrm{ск}}}{c_{p,a}}A_{\mathrm{ск}}\left(d_{\mathrm{пов}}-d_a\right)')
+        st.caption('hск — коефіцієнт тепловіддачі плоскої скибки, Вт/(м²·К); Aск — площа двох поверхонь скибок, м²; dпов — вологовміст повітря біля поверхні, кг/кг. '
+                   'Діаметр скибки 60 мм — припущення. Обмеження діє на початку сушіння, коли поверхня мокра.')
+    else:
+        st.markdown("#### Параметри Page для поточних умов")
 
-    st.write(
-        "Для змінних умов коефіцієнт k визначається на кожному "
-        "часовому інтервалі за Ramaj et al. (2021). Інтервали "
-        "RH=20–60 % позначаються як валідовані; за межами цього "
-        "діапазону k може бути обчислено як явна екстраполяція:"
-    )
+        st.write(
+            "Для змінних умов коефіцієнт k визначається на кожному "
+            "часовому інтервалі за Ramaj et al. (2021). Інтервали "
+            "RH=20–60 % позначаються як валідовані; за межами цього "
+            "діапазону k може бути обчислено як явна екстраполяція:"
+        )
 
-    st.markdown("**Формула 14.5 — коефіцієнт Page у системі тепло- і масообміну**")
+        st.markdown("**Формула 14.5 — коефіцієнт Page у системі тепло- і масообміну**")
 
-    st.latex(
-        r"k=2.8\cdot10^{-3}"
-        r"\exp(0.059T_a)"
-        r"RH^{-0.139}"
-        r"v_a^{0.025},"
-        r"\qquad n=0.784"
-    )
+        st.latex(
+            r"k=2.8\cdot10^{-3}"
+            r"\exp(0.059T_a)"
+            r"RH^{-0.139}"
+            r"v_a^{0.025},"
+            r"\qquad n=0.784"
+        )
 
     # Try to use a recommended velocity from Google Sheets only as a
     # starting value for the UI. If absent, use the same neutral
@@ -11904,7 +12450,7 @@ with tab_heat_mass:
         pass
 
     air_velocity_stage14 = st.number_input(
-        "Локальна швидкість через шар v_Page, м/с",
+        "Локальна швидкість через шар v_шар, м/с" if MAT['key'] == 'wheat' else 'Швидкість повітря через лоток, м/с',
         min_value=0.15,
         max_value=1.00,
         value=float(default_velocity),
@@ -11913,13 +12459,16 @@ with tab_heat_mass:
         key="stage14_air_velocity_m_s",
     )
 
-    st.caption(
-        "Це локальна швидкість сушильного агента, яка входить "
-        "у кореляцію Page. У Ramaj et al. повітря проходило через "
-        "поровий об'єм зерна в циліндричному тримачі з перфорованим "
-        "дном. Тому цю швидкість не слід автоматично множити на "
-        "повний поперечний переріз сушильної камери."
-    )
+    if MAT['key'] == 'apple':
+        st.caption('Швидкість віднесено до повної площі лотка. Досліди проведено за 0,5–2 м/с; за меншої швидкості час є екстраполяцією.')
+    else:
+        st.caption(
+            "Це локальна швидкість сушильного агента, яка входить "
+            "у кореляцію Page. У Ramaj et al. повітря проходило через "
+            "поровий об'єм зерна в циліндричному тримачі з перфорованим "
+            "дном. Тому цю швидкість не слід автоматично множити на "
+            "повний поперечний переріз сушильної камери."
+        )
 
     if "equilibrium_moisture_profile" not in st.session_state:
         st.warning(
@@ -11982,14 +12531,17 @@ with tab_heat_mass:
             if coupling_summary[
                 "extrapolated_active_intervals"
             ] > 0:
-                st.warning(
-                    "Для частини денних інтервалів RH лежить поза "
-                    "експериментальним діапазоном Page 20–60 %. "
-                    "Коефіцієнт k для них розраховується за тією самою "
-                    "кореляцією, але статус інтервалу встановлюється "
-                    "як «page_rh_extrapolation». Фактичне RH не "
-                    "замінюється штучно на 20 або 60 %."
-                )
+                if MAT['key'] == 'apple':
+                    st.warning('Частина денних інтервалів лежить поза умовами дослідів (40–80 °C, RH до 40 %, 0,5–2 м/с, 2–6 мм). Їх позначено як екстраполяцію.')
+                else:
+                    st.warning(
+                        "Для частини денних інтервалів RH лежить поза "
+                        "експериментальним діапазоном Page 20–60 %. "
+                        "Коефіцієнт k для них розраховується за тією самою "
+                        "кореляцією, але статус інтервалу встановлюється "
+                        "як «page_rh_extrapolation». Фактичне RH не "
+                        "замінюється штучно на 20 або 60 %."
+                    )
 
                 s1, s2 = st.columns(2)
 
@@ -12007,32 +12559,41 @@ with tab_heat_mass:
                     ),
                 )
 
-                st.caption(
-                    "Δk тут є лише діагностикою: порівнюється k за "
-                    "фактичним RH з k, який був би отриманий при "
-                    "обмеженні RH найближчою межею валідованого "
-                    "діапазону (20 або 60 %). У сам розрахунок "
-                    "використовується k за фактичним RH."
-                )
+                if MAT['key'] == 'apple':
+                    st.caption('Δk — порівняння k за фактичним RH з k за RH, обмеженим 40 %.')
+                else:
+                    st.caption(
+                        "Δk тут є лише діагностикою: порівнюється k за "
+                        "фактичним RH з k, який був би отриманий при "
+                        "обмеженні RH найближчою межею валідованого "
+                        "діапазону (20 або 60 %). У сам розрахунок "
+                        "використовується k за фактичним RH."
+                    )
 
             if coupling_summary[
                 "unusable_active_intervals"
             ] > 0:
-                st.error(
-                    "Є денні інтервали, для яких повна зв'язка "
-                    "Page + Modified Oswin непридатна: температура "
-                    "або швидкість лежить поза областю Page, або "
-                    "параметри лежать поза областю Modified Oswin."
-                )
+                if MAT['key'] == 'apple':
+                    st.error('Є денні інтервали, для яких модель яблук непридатна.')
+                else:
+                    st.error(
+                        "Є денні інтервали, для яких повна зв'язка "
+                        "Page + Modified Oswin непридатна: температура "
+                        "або швидкість лежить поза областю Page, або "
+                        "параметри лежать поза областю Modified Oswin."
+                    )
 
             if (
                 coupling_summary["extrapolated_active_intervals"] == 0
                 and coupling_summary["unusable_active_intervals"] == 0
             ):
-                st.success(
-                    "Усі активні денні інтервали лежать у межах "
-                    "експериментальної області Page."
-                )
+                if MAT['key'] == 'apple':
+                    st.success('Усі активні денні інтервали лежать у межах дослідів Midilli.')
+                else:
+                    st.success(
+                        "Усі активні денні інтервали лежать у межах "
+                        "експериментальної області Page."
+                    )
 
             stage14_columns = [
                 "operating_mode",
@@ -12066,7 +12627,7 @@ with tab_heat_mass:
                     "operating_mode": "Режим",
                     "drying_air_temperature_c": "Tₐ, °C",
                     "drying_air_inlet_rh_pct": "RHₐ, %",
-                    "air_velocity_m_s": "vPage, м/с",
+                    "air_velocity_m_s": "vшар, м/с",
                     "equilibrium_moisture_db_kg_kg": "Xeq, кг/кг с.р.",
                     "page_k_min_inv": "k, хв⁻ⁿ",
                     "page_n": "n, –",
@@ -12095,7 +12656,7 @@ with tab_heat_mass:
                 ].rename(
                     columns={
                         "page_k_min_inv":
-                        "Коефіцієнт Page k, хв⁻ⁿ"
+                        "Коефіцієнт k, хв⁻ⁿ"
                     }
                 ),
                 use_container_width=True,
@@ -12132,7 +12693,7 @@ with tab_heat_mass:
                 "Пористість шару продукту",
                 "Об'ємна густина сухої речовини в шарі",
                 "Конвективний теплообмін повітря-продукт",
-                "Питома поверхня зерна в шарі",
+                "Питома поверхня продукту в шарі",
                 "Теплоємність сухої речовини продукту",
                 "Початкова температура продукту",
                 "Зв'язок швидкості потоку з масовою витратою",
@@ -12172,48 +12733,55 @@ with tab_coupled:
         "Етап 15. Зональний спільний розрахунок сушіння"
     )
 
-    st.info(
-        "На цьому етапі локальна швидкість v_Page відділена від "
-        "загальної продуктивності вентилятора. У Ramaj et al. "
-        "швидкість вимірювалася для повітря, що проходило через "
-        "поровий об'єм зерна у тримачі з перфорованим дном. "
-        "Тому V̇вент визначається через активну площу проходу "
-        "безпосередньо через продукт, а не через повний переріз камери."
-    )
-
-    st.markdown("#### 1. Обмеження вихідної Page-моделі")
-
-    source_x0 = 0.282
-    source_x0_unc = 0.015
-    source_w0 = source_x0 / (1.0 + source_x0) * 100.0
-
-    model_x0 = (
-        float(product["initial_moisture_pct"]) / 100.0
-    ) / (
-        1.0
-        - float(product["initial_moisture_pct"]) / 100.0
-    )
-
-    st.write(
-        "Ramaj et al. (2021), зерно перед сушінням зволожено до "
-        f"**X₀={source_x0:.3f}±{source_x0_unc:.3f} кг/кг d.b.** "
-        f"(≈ **{source_w0:.2f} % w.b.**). "
-        "Наша модель: "
-        f"**X₀={model_x0:.3f} кг/кг d.b.** "
-        f"({float(product['initial_moisture_pct']):.1f} % w.b.)."
-    )
-
-    if model_x0 > source_x0 + source_x0_unc:
-        st.warning(
-            "Початкова частина процесу є екстраполяцією Page "
-            "за станом продукту. Вона маркується окремо; "
-            "штучний коригувальний коефіцієнт не вводиться."
-        )
+    if MAT['key'] == 'apple':
+        st.info('Повітря послідовно проходить крізь лотки зі скибками. На кожному лотку враховано його температуру, RH, рівноважну вологість, кінетику Midilli та межу зовнішнього масообміну.')
+        model_x0 = float(product['initial_moisture_pct']) / (100.0 - float(product['initial_moisture_pct']))
+        st.markdown('#### 1. Обмеження вихідної моделі')
+        st.write(f"У дослідах Golab початковий вологовміст 5,0–6,4 кг/кг с.р. Наша модель: **X₀ = {model_x0:.2f} кг/кг с.р.** ({float(product['initial_moisture_pct']):.1f} % w.b.).")
+        (st.success if 5.0 <= model_x0 <= 6.4 else st.warning)('Початкова вологість у межах дослідів.' if 5.0 <= model_x0 <= 6.4 else 'Початкова вологість поза межами дослідів.')
     else:
-        st.success(
-            "Початкова вологість зерна лежить у межах дослідів, "
-            "за якими визначено коефіцієнти Page."
+        st.info(
+            "На цьому етапі локальна швидкість v_шар відділена від "
+            "загальної продуктивності вентилятора. У Ramaj et al. "
+            "швидкість вимірювалася для повітря, що проходило через "
+            "поровий об'єм зерна у тримачі з перфорованим дном. "
+            "Тому V̇вент визначається через активну площу проходу "
+            "безпосередньо через продукт, а не через повний переріз камери."
         )
+
+        st.markdown("#### 1. Обмеження вихідної Page-моделі")
+
+        source_x0 = 0.282
+        source_x0_unc = 0.015
+        source_w0 = source_x0 / (1.0 + source_x0) * 100.0
+
+        model_x0 = (
+            float(product["initial_moisture_pct"]) / 100.0
+        ) / (
+            1.0
+            - float(product["initial_moisture_pct"]) / 100.0
+        )
+
+        st.write(
+            "Ramaj et al. (2021), зерно перед сушінням зволожено до "
+            f"**X₀={source_x0:.3f}±{source_x0_unc:.3f} кг/кг d.b.** "
+            f"(≈ **{source_w0:.2f} % w.b.**). "
+            "Наша модель: "
+            f"**X₀={model_x0:.3f} кг/кг d.b.** "
+            f"({float(product['initial_moisture_pct']):.1f} % w.b.)."
+        )
+
+        if model_x0 > source_x0 + source_x0_unc:
+            st.warning(
+                "Початкова частина процесу є екстраполяцією Page "
+                "за станом продукту. Вона маркується окремо; "
+                "штучний коригувальний коефіцієнт не вводиться."
+            )
+        else:
+            st.success(
+                "Початкова вологість зерна лежить у межах дослідів, "
+                "за якими визначено коефіцієнти Page."
+            )
 
     if "heat_mass_transfer_input_profile" not in st.session_state:
         st.warning(
@@ -12265,7 +12833,7 @@ with tab_coupled:
             parallel_path_count = 1
             st.write(
                 "Одне й те саме повітря послідовно проходить "
-                "через зони/шари продукту. Для зв'язку з v_Page "
+                "через зони/шари продукту. Для зв'язку з v_шар "
                 "використовується площа одного активного шару."
             )
 
@@ -12275,7 +12843,7 @@ with tab_coupled:
                 "Загальний потік вентилятора ділиться між "
                 f"**{tray_count_geom}** однаковими паралельними "
                 "трактами. Кожен тракт має ту саму локальну "
-                "швидкість v_Page."
+                "швидкість v_шар."
             )
 
         else:
@@ -12325,14 +12893,14 @@ with tab_coupled:
 
         st.caption(
             "Це площа поперечного перерізу шару, до якої відноситься "
-            "локальна superficial velocity v_Page. Вона не є сумою "
+            "локальна superficial velocity v_шар. Вона не є сумою "
             "площ отворів перфорації. Для packed/thin-layer потоку "
             "superficial velocity відноситься до повної площі "
             "поперечного перерізу шару."
         )
 
         st.markdown(
-            "#### 4. Зв'язок v_Page із продуктивністю вентилятора"
+            "#### 4. Зв'язок v_шар із продуктивністю вентилятора"
         )
 
         page_velocity_series = pd.to_numeric(
@@ -12367,7 +12935,7 @@ with tab_coupled:
 
         st.latex(
             r"\dot V_{\mathrm{тракт}}"
-            r"=v_{\mathrm{Page}}A_{\mathrm{шар}}"
+            r"=v_{\mathrm{шар}}A_{\mathrm{шар}}"
         )
 
         st.markdown("**Формула 15.2 — сумарна витрата вентилятора**")
@@ -12378,14 +12946,14 @@ with tab_coupled:
         )
 
         st.caption(
-            "Позначення: V̇тракт — витрата повітря через один тракт, м³/с; vPage — локальна швидкість у шарі, м/с; "
+            "Позначення: V̇тракт — витрата повітря через один тракт, м³/с; vшар — локальна швидкість у шарі, м/с; "
             "Aшар — активна площа потоку, м²; N∥ — кількість паралельних трактів; V̇вент — сумарна витрата вентилятора, м³/с."
         )
 
         f1, f2, f3, f4 = st.columns(4)
 
         f1.metric(
-            "v_Page",
+            "v_шар",
             f"{v_page_design:.2f} м/с",
         )
 
@@ -12406,7 +12974,7 @@ with tab_coupled:
 
         st.write(
             "Для порівняння, стара схема автоматично множила "
-            f"v_Page на повний переріз камери і давала "
+            f"v_шар на повний переріз камери і давала "
             f"**{old_wrong_mapping_m3_h:.0f} м³/год**. "
             "Це значення більше не використовується у розрахунку."
         )
@@ -12611,16 +13179,22 @@ with tab_coupled:
                     "page_rh_extrapolated_intervals"
                 ] > 0
             ):
-                st.warning(
-                    "Є інтервали з екстраполяцією Page за RH "
-                    "поза 20–60 %. Вони маркуються окремо."
-                )
+                if MAT['key'] == 'apple':
+                    st.warning('Є інтервали поза умовами дослідів Midilli. Вони маркуються окремо.')
+                else:
+                    st.warning(
+                        "Є інтервали з екстраполяцією Page за RH "
+                        "поза 20–60 %. Вони маркуються окремо."
+                    )
 
             if coupled_summary["unusable_intervals"] > 0:
-                st.error(
-                    "Є інтервали, де хоча б одна зона виходить "
-                    "за допустимі T/v Page або область Modified Oswin."
-                )
+                if MAT['key'] == 'apple':
+                    st.error('Є інтервали, де хоча б одна зона виходить за межі моделі яблук.')
+                else:
+                    st.error(
+                        "Є інтервали, де хоча б одна зона виходить "
+                        "за допустимі T/v Page або область Modified Oswin."
+                    )
 
             st.markdown(
                 "#### 8. Порівняння фактичної та цільової вологості"
@@ -12631,7 +13205,7 @@ with tab_coupled:
             )
 
             comparison_df[
-                "Зональна Page, % w.b."
+                "Зональна модель, % w.b."
             ] = coupled_profile[
                 "zonal_average_moisture_end_wb_pct"
             ]
@@ -12728,7 +13302,7 @@ with tab_coupled:
                 zone_cols15 = [c for c in zone_cols15 if c in coupled_zone_profile.columns]
                 zone_display15 = coupled_zone_profile[zone_cols15].copy().rename(
                     columns={
-                        "time_local": "Час", "zone": "Зона", "page_velocity_m_s": "vPage, м/с",
+                        "time_local": "Час", "zone": "Зона", "page_velocity_m_s": "vшар, м/с",
                         "x_start_db_kg_kg": "Xпоч, кг/кг с.р.", "x_end_db_kg_kg": "Xкін, кг/кг с.р.",
                         "moisture_end_wb_pct": "Wкін, % в.б.", "air_inlet_temp_c": "Tпов,вх, °C",
                         "air_inlet_rh_pct": "RHпов,вх, %", "air_inlet_humidity_ratio_g_kg": "dпов,вх, г/кг с.п.",
@@ -12771,14 +13345,17 @@ with tab_coupled:
                     key="download_zonal_details_stage15_v12",
                 )
 
-            st.warning(
-                "Схема повітророзподілу є конструктивним вибором. "
-                "Якщо реальна сушарка має горизонтальний обдув над "
-                "лотками, а не проходження повітря крізь шар зерна, "
-                "пряме перенесення v_Page із Ramaj потребуватиме "
-                "окремого обґрунтування або експериментальної "
-                "валідації."
-            )
+            if MAT['key'] == 'apple':
+                st.warning('Схема повітророзподілу є конструктивним вибором. За обдуву вздовж лотків швидкість біля скибок буде іншою; це треба перевірити дослідом.')
+            else:
+                st.warning(
+                    "Схема повітророзподілу є конструктивним вибором. "
+                    "Якщо реальна сушарка має горизонтальний обдув над "
+                    "лотками, а не проходження повітря крізь шар зерна, "
+                    "пряме перенесення v_шар із Ramaj потребуватиме "
+                    "окремого обґрунтування або експериментальної "
+                    "валідації."
+                )
 
 # ---------------------------------------------------------------------
 # 11. ПЕРЕВІРКА ПРОДУКТИВНОСТІ СУШІННЯ
@@ -13096,7 +13673,7 @@ with tab_performance:
                         "експериментально підтвердженим запасом. "
                         f"Приблизно {extrapolation_share:.1f} % "
                         "видаленої води в етапі 15 припадає на "
-                        "область екстраполяції Page за початковим "
+                        "область екстраполяції кінетичної моделі за початковим "
                         "вологовмістом продукту."
                     )
 
@@ -13214,7 +13791,7 @@ with tab_air_heating:
 
     st.warning(
         "Tсуш у поточній моделі ще є цільовою заданою температурою "
-        "(для базової пшениці 40 °C), а не температурою, вже "
+        f"({float(product['target_drying_temp_c']):.0f} °C), а не температурою, вже "
         "забезпеченою сонячним колектором. Тут визначається "
         "теплову ПОТРЕБУ. На подальших етапах вона буде порівняна "
         "з реально доступною тепловою генерацією."
@@ -13802,20 +14379,20 @@ with tab_product_heating:
 
     st.info(
         "На цьому етапі не задається штучна динамічна температура "
-        "зерна. Для розрахунку Tₚ(t) потрібні коефіцієнт "
-        "теплообміну повітря–зерно, питома поверхня та інші "
+        "продукту. Для розрахунку Tₚ(t) потрібні коефіцієнт "
+        "теплообміну повітря–продукт, питома поверхня та інші "
         "параметри повної системи з п.14. Натомість тут "
         "визначається прозора розрахункова теплота, необхідна "
         "для нагрівання початкового вологого продукту від Tₚ,0 "
         "до вибраної референсної температури Tₚ,ref."
     )
 
-    st.markdown("#### Теплоємність вологої пшениці")
+    st.markdown("#### Теплоємність вологого продукту")
 
-    st.markdown("**Формула 19.1 — питома теплоємність вологої пшениці**")
+    st.markdown("**Формула 19.1 — питома теплоємність вологого продукту**")
 
     st.latex(
-        r"c_{p,\mathrm{пш}}"
+        r"c_{p,\mathrm{прод}}"
         r"=(1-W)c_{p,\mathrm{сух}}"
         r"+Wc_{p,\mathrm{в}}"
     )
@@ -13824,10 +14401,10 @@ with tab_product_heating:
         "де W — масова частка води на вологій основі."
     )
 
-    st.markdown("**Довідкове значення 19.2 — теплоємність сухої речовини пшениці**")
+    st.markdown("**Довідкове значення 19.2 — теплоємність сухої речовини**")
 
     st.latex(
-        r"c_{p,\mathrm{сух}}=1.550\ "
+        r"c_{p,\mathrm{сух}}=" + f"{MAT['cp']:.3f}" + r"\ "
         r"\mathrm{kJ/(kg\cdot K)}"
     )
 
@@ -13838,12 +14415,15 @@ with tab_product_heating:
         r"\mathrm{kJ/(kg\cdot K)}"
     )
 
-    st.caption(
-        "Для сухої речовини пшениці використано значення "
-        "1,550 кДж/(кг·К) за Kharchenko, Chornyi & Sharan (2020), "
-        "Ukrainian Journal of Food Science, 8(1), 58–67, "
-        "DOI 10.24263/2310-1008-2020-8-1-7."
-    )
+    if MAT['key'] == 'apple':
+        st.caption('Для сухої речовини яблук — вуглеводи за Choi–Okos за 40 °C: 1,5488 + 1,9625·10⁻³T − 5,94·10⁻⁶T² = 1,62 кДж/(кг·К).')
+    else:
+        st.caption(
+            "Для сухої речовини пшениці використано значення "
+            "1,550 кДж/(кг·К) за Kharchenko, Chornyi & Sharan (2020), "
+            "Ukrainian Journal of Food Science, 8(1), 58–67, "
+            "DOI 10.24263/2310-1008-2020-8-1-7."
+        )
 
     st.markdown("#### Розрахункова теплота")
 
@@ -13865,7 +14445,7 @@ with tab_product_heating:
 
     st.warning(
         "Цей розрахунок є енергетичною оцінкою, а не прогнозом "
-        "фактичної температурної траєкторії зерна. Значення "
+        "фактичної температурної траєкторії продукту. Значення "
         "Tₚ,ref можна трактувати як розрахунковий температурний "
         "рівень для оцінки теплота на нагрівання. За замовчуванням "
         "використовується цільова температура сушильного агента "
@@ -13956,7 +14536,7 @@ with tab_product_heating:
             st.caption(
                 "Початкову температуру автоматично прийнято рівною "
                 "температурі зовнішнього повітря на початку процесу. "
-                "Якщо фактична температура зерна перед завантаженням "
+                "Якщо фактична температура продукту перед завантаженням "
                 "відома, її слід ввести вручну."
             )
 
@@ -13990,6 +14570,7 @@ with tab_product_heating:
                 product_heat_summary,
             ) = calculate_product_sensible_heat_stage19(
                 coupled_profile=coupled19,
+                dry_matter_cp_kj_kg_k=MAT['cp'],
                 dry_matter_kg=float(
                     balance19["dry_matter_kg"]
                 ),
@@ -14030,7 +14611,7 @@ with tab_product_heating:
             p1, p2, p3, p4 = st.columns(4)
 
             p1.metric(
-                "cₚ початкового зерна",
+                "cₚ початкового продукту",
                 (
                     f"{product_heat_summary['initial_wet_product_cp_kj_kg_k']:.3f} "
                     "кДж/(кг·К)"
@@ -16285,37 +16866,37 @@ with tab_dynamic_closure:
             float(product["final_moisture_pct"]),
         )
 
-        st.markdown("#### 24A. Температура пшениці у нерухомому зерновому шарі")
+        st.markdown("#### 24A. Температура продукту в нерухомому шарі")
 
-        st.markdown("**Формула 24.1 — пористість зернового шару**")
+        st.markdown("**Формула 24.1 — пористість шару**")
         st.latex(r"\varepsilon=1-\frac{\rho_{\mathrm{нас}}}{\rho_{\mathrm{з}}}")
         st.caption(
             "Позначення: ε — пористість шару, –; ρнас — насипна густина шару з геометрії моделі, кг/м³; "
-            "ρз — густина окремої зернівки, кг/м³."
+            "ρз — густина окремої зернівки або скибки, кг/м³."
         )
 
-        st.markdown("**Формула 24.2 — критерій Рейнольдса для зернового шару**")
+        st.markdown("**Формула 24.2 — критерій Рейнольдса для шару**")
         st.latex(r"\mathrm{Re}_p=\frac{\rho_a u_s d_e}{\mu_a}")
         st.caption(
-            "Позначення: Reₚ — критерій Рейнольдса за діаметром зернівки; ρa — густина повітря, кг/м³; "
-            "uₛ — поверхнева швидкість повітря через шар, м/с; dₑ — еквівалентний діаметр зернівки, м; "
+            "Позначення: Reₚ — критерій Рейнольдса за еквівалентним діаметром; ρa — густина повітря, кг/м³; "
+            "uₛ — поверхнева швидкість повітря через шар, м/с; dₑ — еквівалентний діаметр зернівки або скибки, м; "
             "μa — динамічна в'язкість повітря, Па·с."
         )
 
-        st.markdown("**Формула 24.3 — критерій Нуссельта для теплообміну повітря із зерном**")
+        st.markdown("**Формула 24.3 — критерій Нуссельта для теплообміну повітря з продуктом**")
         st.latex(r"\mathrm{Nu}_p=2+1.1\,\mathrm{Re}_p^{0.6}\mathrm{Pr}^{1/3}")
         st.caption(
             "Позначення: Nuₚ — критерій Нуссельта; Pr — критерій Прандтля. "
             "Використано кореляцію Wakao–Kaguei для теплообміну між газом і частинками нерухомого шару."
         )
 
-        st.markdown("**Формула 24.4 — коефіцієнт тепловіддачі від повітря до зерна**")
+        st.markdown("**Формула 24.4 — коефіцієнт тепловіддачі від повітря до продукту**")
         st.latex(r"h_p=\frac{\mathrm{Nu}_p\lambda_a}{d_e}")
         st.caption("Позначення: hₚ — коефіцієнт тепловіддачі, Вт/(м²·К); λa — теплопровідність повітря, Вт/(м·К).")
 
-        st.markdown("**Формула 24.5 — питома міжфазна поверхня зернового шару**")
+        st.markdown("**Формула 24.5 — питома міжфазна поверхня шару**")
         st.latex(r"a_s=\frac{6(1-\varepsilon)}{d_e}")
-        st.caption("Позначення: aₛ — площа поверхні зерна на одиницю об'єму шару, м²/м³.")
+        st.caption("Позначення: aₛ — площа поверхні продукту на одиницю об'єму шару, м²/м³.")
 
         st.markdown("**Формула 24.6 — об'ємний коефіцієнт теплообміну**")
         st.latex(r"h_v=h_p a_s")
@@ -16328,16 +16909,19 @@ with tab_dynamic_closure:
         )
         st.caption(
             "Позначення: Cₚ — теплова ємність партії, кДж/К; Tₚ — температура продукту, °C; Tₐ — середня температура "
-            "повітря в шарі, °C; Vш — об'єм зернового шару, м³; ṁвип — швидкість видалення води, кг/с; "
+            "повітря в шарі, °C; Vш — об'єм шару, м³; ṁвип — швидкість видалення води, кг/с; "
             "hfg — питома теплота пароутворення, кДж/кг."
         )
-        st.caption(
-            "Літературні властивості зернівки: dₑ = 4.49 мм і ρз = 1351.4 кг/м³ — "
-            "Ramaj et al. (2022), Triticum aestivum L., cv. Pionier, X = 0.123 кг/кг с.р. "
-            "У тому самому джерелі наведено ρнас,ref = 782.46 кг/м³ та εref = 0.421. "
-            "Референтні ρнас,ref і εref використовуються для контролю геометрії, а не замість "
-            "геометрично визначених параметрів поточної моделі."
-        )
+        if MAT['key'] == 'apple':
+            st.caption(f"Для скибок dₑ = 3δ = {3 * MAT['slice_mm']:.0f} мм (рівна питома поверхня), ρз = 840 кг/м³ (припущення). У спряженій моделі етапів 37–38 тепловіддачу скибок пораховано як для плоскої поверхні.")
+        else:
+            st.caption(
+                "Літературні властивості зернівки: dₑ = 4.49 мм і ρз = 1351.4 кг/м³ — "
+                "Ramaj et al. (2022), Triticum aestivum L., cv. Pionier, X = 0.123 кг/кг с.р. "
+                "У тому самому джерелі наведено ρнас,ref = 782.46 кг/м³ та εref = 0.421. "
+                "Референтні ρнас,ref і εref використовуються для контролю геометрії, а не замість "
+                "геометрично визначених параметрів поточної моделі."
+            )
 
         try:
             product_dynamic24, product_dynamic_summary24 = calculate_product_temperature_stage24(
@@ -16348,8 +16932,8 @@ with tab_dynamic_closure:
                 dry_matter_cp_kj_kg_k=float(product_summary24["dry_matter_cp_kj_kg_k"]),
                 water_cp_kj_kg_k=float(product_summary24["water_cp_kj_kg_k"]),
                 step_minutes=int(model_step_minutes),
-                equivalent_kernel_diameter_m=0.00449,
-                reference_kernel_density_kg_m3=1351.4,
+                equivalent_kernel_diameter_m=0.00449 if MAT['key'] == 'wheat' else 0.003 * MAT['slice_mm'],
+                reference_kernel_density_kg_m3=MAT['rho'],
                 max_product_temp_c=float(product.get("max_product_temp_c", product["target_drying_temp_c"])),
             )
         except Exception as exc:
@@ -16374,12 +16958,13 @@ with tab_dynamic_closure:
             p8.metric("Середній hᵥ", f"{product_dynamic_summary24['mean_product_hv_w_m3_k']:.0f} Вт/(м³·К)")
 
             density_diff24 = product_dynamic_summary24["bulk_density_difference_vs_pionier_pct"]
-            st.caption(
-                "Контроль геометрії: літературне значення для Pionier "
-                "ρнас,ref = 782.46 кг/м³, εref = 0.421. "
-                f"Для поточної геометрії відхилення ρнас становить {density_diff24:+.1f} %. "
-                "Це порівняння не змінює введену геометрію автоматично."
-            )
+            if MAT['key'] == 'wheat':
+                st.caption(
+                    "Контроль геометрії: літературне значення для Pionier "
+                    "ρнас,ref = 782.46 кг/м³, εref = 0.421. "
+                    f"Для поточної геометрії відхилення ρнас становить {density_diff24:+.1f} %. "
+                    "Це порівняння не змінює введену геометрію автоматично."
+                )
 
             p9,p10,p11=st.columns(3)
             p9.metric("Середній Reₚ", f"{product_dynamic_summary24['mean_product_re']:.1f}")
@@ -16548,7 +17133,7 @@ with tab_dynamic_closure:
                     }), width="stretch"
                 )
                 st.caption(
-                    "Поточна теплова модель є one-way: Tₚ(t) уточнює тепловий баланс, але Page-кінетика п.15 у цьому самому запуску повторно не перераховується."
+                    "Поточна теплова модель є one-way: Tₚ(t) уточнює тепловий баланс, але кінетика п.15 у цьому самому запуску повторно не перераховується."
                 )
 
                 st.download_button(
@@ -17676,7 +18261,8 @@ with tab_storage_verification:
 # =====================================================================
 STAGE30_RESULT_KEYS = ('stage30_fingerprint', 'stage30_base', 'stage39_design', 'stage38_profile', 'stage38_summary', 'stage36_night_table', 'stage39_equipment',
     'stage39_checks', 'stage39_reserve', 'stage40_table', 'stage40_sources', 'stage40_patent', 'stage41_table', 'stage41_overall', 'stage42_table', 'stage42_best', 'stage42_sensitivity',
-    'stage42_mc_samples', 'stage42_mc_summary', 'stage45_verification', 'stage45_step', 'stage45_cross', 'stage46_summary_table')
+    'stage42_mc_samples', 'stage42_mc_summary', 'stage45_verification', 'stage45_step', 'stage45_cross', 'stage46_summary_table',
+    'cycle_table', 'cycle_cases', 'cycle_profile', 'cycle_batches', 'cycle_reload')
 
 
 def stage30_formulas_ui(stage: int) -> None:
@@ -17753,7 +18339,8 @@ with tab_heat_exchanger:
                         point30 = dict(v=best30['v'], tdry=best30['tdry'], area=best30['area'])
                     else:
                         point30 = {}
-                    sized30 = stage39_size_tank(base30, share30 / 100, night=night30, allow_night_drying=night_dry30, **point30)
+                    # Яблука вночі сохнуть, доки вистачає теплоти бака; сам бак підбирається за денною потребою.
+                    sized30 = stage39_size_tank(base30, share30 / 100, night=night30, allow_night_drying=night_dry30 and MAT['key'] == 'wheat', **point30)
                     if sized30 is None:
                         raise ValueError(f"За розрахункової погоди ({100 * params30['design_sun']:.0f} % випромінювання) бак не прогрівається для швидкості "
                                          f"{point30.get('v', base30['v']):.2f} м/с. Обери автоматичний підбір, меншу швидкість або більшу площу колектора.")
@@ -17808,7 +18395,7 @@ with tab_heat_exchanger:
         st.dataframe(pd.DataFrame([{'Ділянка': k, 'Втрата тиску, Па': v, 'Частка, %': 100 * v / ae['dp_total_pa']} for k, v in ae['dp_parts_pa'].items()]).round(1), hide_index=True)
         st.dataframe(pd.DataFrame([{'Контур': n, 'Витрата, л/год': h['flow_l_h'], 'Труба, мм': h['pipe_d_mm'], 'Швидкість, м/с': h['velocity_m_s'], 'Опір, кПа': h['dp_kpa'], 'Напір, м': h['head_m'],
             'Насос, Вт': h['pump_w']} for n, h in (('Колектор — бак', d30['hyd_col']), ('Бак — HX', d30['hyd_hx']))]).round(2), hide_index=True)
-        st.caption(f"Дійсна товщина шару за насипною густиною: {1000 * ae['layer_real_m']:.1f} мм. Контроль за Ergun: {ae['bed_ergun_pa_m']:.0f} Па/м проти {ae['bed_grad_pa_m']:.0f} Па/м за ASABE D272.3.")
+        st.caption(f"Скибки {1000 * ae['layer_real_m']:.1f} мм закривають {100 * ae['coverage']:.0f} % площі лотків." if MAT['key'] == 'apple' else f"Дійсна товщина шару за насипною густиною: {1000 * ae['layer_real_m']:.1f} мм. Контроль за Ergun: {ae['bed_ergun_pa_m']:.0f} Па/м проти {ae['bed_grad_pa_m']:.0f} Па/м за ASABE D272.3.")
         if not ae['bed_in_range']:
             st.warning('Швидкість вища за 0,203 м/с: опір шару є екстраполяцією даних ASABE D272.3.')
     stage30_formulas_ui(31)
@@ -17867,16 +18454,17 @@ with tab_coupled_system:
         st.line_chart(p38.loc[p38['phase'] == 'Робочий цикл', ['dew_margin_k']].rename(columns={'dew_margin_k': 'Запас до точки роси на стінці, К'}))
         st.markdown('#### Етапи 37–38. Продукт, повітря, бак')
         w38 = p38[p38['phase'] == 'Робочий цикл']
-        st.markdown('**Графік 37.1 — вологість зерна, % w.b.**')
+        st.markdown('**Графік 37.1 — вологість продукту, % w.b.**')
         st.line_chart(w38[['moisture_first_wb_pct', 'moisture_wb_pct', 'moisture_last_wb_pct']].rename(columns={'moisture_first_wb_pct': 'Перший шар', 'moisture_wb_pct': 'Середня', 'moisture_last_wb_pct': 'Останній шар'}))
         st.markdown('**Графік 37.2 — температури під час сушіння, °C**')
-        st.line_chart(w38.loc[w38['fan_on'], ['air_in_c', 'air_out_c', 'grain_temp_c']].rename(columns={'air_in_c': 'Повітря перед продуктом', 'air_out_c': 'Повітря після продукту', 'grain_temp_c': 'Зерно'}))
+        st.line_chart(w38.loc[w38['fan_on'], ['air_in_c', 'air_out_c', 'grain_temp_c']].rename(columns={'air_in_c': 'Повітря перед продуктом', 'air_out_c': 'Повітря після продукту', 'grain_temp_c': 'Продукт'}))
         st.markdown('**Графік 38.1 — бак, °C**')
         st.line_chart(p38[['water_temp_c', 'pcm_temp_c']].rename(columns={'water_temp_c': 'Вода', 'pcm_temp_c': 'PCM'}))
-        st.dataframe(pd.DataFrame([('Бак', s38['residual_tank_kwh'], 'кВт·год'), ('Камера: повітря й зерно', s38['residual_chamber_kwh'], 'кВт·год'), ('Огородження', s38['residual_wall_kwh'], 'кВт·год'),
+        st.dataframe(pd.DataFrame([('Бак', s38['residual_tank_kwh'], 'кВт·год'), ('Камера: повітря й продукт', s38['residual_chamber_kwh'], 'кВт·год'), ('Огородження', s38['residual_wall_kwh'], 'кВт·год'),
             ('Шина постійного струму', s38['residual_electric_kwh'], 'кВт·год'), ('Вода', s38['residual_water_kg'], 'кг')], columns=['Баланс', 'Нев’язка', 'Одиниця']).style.format({'Нев’язка': '{:.2e}'}), hide_index=True)
         if s38['page_extrapolation_pct'] > 0:
-            st.caption(f"RH повітря поза областю Page (20–60 %) протягом {s38['page_extrapolation_pct']:.0f} % часу сушіння.")
+            st.caption((f"RH повітря поза областю Page (20–60 %) протягом {s38['page_extrapolation_pct']:.0f} % часу сушіння." if MAT['key'] == 'wheat' else
+                       f"Умови поза областю дослідів Midilli (40–80 °C, RH до 40 %, 0,5–2 м/с, 2–6 мм) протягом {s38['page_extrapolation_pct']:.0f} % часу сушіння."))
         stage30_csv('CSV: часовий ряд етапів 30–38', p38, 'stage38_coupled_profile.csv')
     for n30 in (35, 36, 37, 38):
         stage30_formulas_ui(n30)
@@ -17943,7 +18531,7 @@ with tab_optimization:
     c = st.columns(5)
     for i, (k, name, v0) in enumerate((('sec', 'Вага SEC', .35), ('hours', 'Вага тривалості', .15), ('area', 'Вага площі колектора', .25), ('tank_l', 'Вага об’єму бака', .25))):
         c[i].number_input(name, min_value=0.0, max_value=1.0, value=v0, step=0.05, key='s42_w_' + k, help='Припущення: ваги обирає дослідник.')
-    c[4].number_input('Допустима різниця вологості шарів, % w.b.', min_value=0.1, max_value=10.0, value=2.0, step=0.1, key='s42_spread', help='Припущення.')
+    c[4].number_input('Допустима різниця вологості шарів, % w.b.', min_value=0.1, max_value=10.0, value=2.0, step=0.1, key='s42_spread', help='Припущення. Для яблук 7 %: різницю між лотками вирівнюють витримкою сухих скибок у закритій тарі.')
     if 'stage42_table' in st.session_state:
         t42 = st.session_state['stage42_table']
         cols42 = {'v': 'v, м/с', 'tdry': 'T, °C', 'area': 'A колектора, м²', 'feasible': 'Теплоти досить', 'tank_l': 'Бак, л', 'mpcm': 'PCM, кг', 'hours': 'Сушіння, год', 'sec': 'SEC, кВт·год/кг',
@@ -17975,7 +18563,7 @@ with tab_validation:
     st.dataframe(pd.DataFrame(STAGE43_PROGRAM, columns=['Компонент', 'Що вимірювати', 'Що уточнюється в моделі']), hide_index=True)
     c1, c2 = st.columns(2)
     fits43 = []
-    for col43, name43, cols43, fit43 in ((c1, 'Колектор', ['G', 'Tm', 'Ta', 'q'], stage43_fit_collector), (c2, 'Кінетика Page', ['t_min', 'MR'], stage43_fit_page)):
+    for col43, name43, cols43, fit43 in ((c1, 'Колектор', ['G', 'Tm', 'Ta', 'q'], stage43_fit_collector), (c2, f"Кінетика {MAT['model']}", ['t_min', 'MR'], stage43_fit_page if MAT['key'] == 'wheat' else stage43_fit_midilli)):
         col43.download_button(f'Шаблон CSV: {name43}', data=(','.join(cols43) + '\n').encode('utf-8-sig'), file_name=f"stage43_{'collector' if 'G' in cols43 else 'page'}_template.csv", mime='text/csv', key='tpl43_' + name43)
         up43 = col43.file_uploader(f'Дані досліду: {name43}', type='csv', key='up43_' + name43)
         if up43 is not None:
@@ -17987,7 +18575,7 @@ with tab_validation:
     if fits43:
         st.session_state['stage43_fits'] = pd.DataFrame(fits43)
         st.dataframe(st.session_state['stage43_fits'], hide_index=True)
-        st.caption('Отримані коефіцієнти колектора внеси на етапі 25; k і n порівняй з моделлю Page етапу 12.')
+        st.caption('Отримані коефіцієнти колектора внеси на етапі 25; параметри кінетики порівняй з моделлю етапу 12.')
     else:
         st.session_state.pop('stage43_fits', None)
     stage30_formulas_ui(43)
@@ -18044,3 +18632,47 @@ with tab_export:
             st.session_state['export_zip_bytes'] = build_export_zip(snapshot)
     if 'export_zip_bytes' in st.session_state:
         st.download_button('Завантажити Solar_Dryer_All_Results.zip', data=st.session_state['export_zip_bytes'], file_name='Solar_Dryer_All_Results.zip', mime='application/zip', key='export_download')
+
+with tab_cycle:
+    st.subheader('Дводенний цикл: як сушарка працює вдень і вночі')
+    st.caption(('Одна партія сохне лише кілька годин, тому на дві доби процес розтягують кількістю зерна: суху партію вивантажують, вологу завантажують. '
+                if MAT['key'] == 'wheat' else 'Скибки яблук сохнуть довше за світловий день, тому партія переходить у ніч. Суху партію вивантажують, свіжу завантажують. ')
+              +               'Удень колектор сушить і гріє бак, уночі теплоту дає бак.')
+    if not ready30:
+        st.info('Спершу має бути виконано розрахунок у вкладці 25.')
+    else:
+        reload47 = st.number_input('Перезавантаження між партіями, год (припущення)', min_value=0.0, max_value=6.0, value=0.5, step=0.25, key='cycle_reload_h')
+        if st.button('Розрахувати дводенний цикл', type='primary', key='cycle_run_btn'):
+            with st.spinner('Розрахунок п’яти варіантів…'):
+                table47, cases47 = cycle_compare(base30, d30, reload47, night=night30)
+                st.session_state.update({'cycle_table': table47, 'cycle_cases': cases47, 'cycle_reload': {'hours': reload47}})
+        if 'cycle_table' in st.session_state:
+            if abs(st.session_state['cycle_reload']['hours'] - reload47) > 1e-9:
+                st.warning('Тривалість перезавантаження змінено. Натисни кнопку ще раз.')
+            st.dataframe(st.session_state['cycle_table'].round(1), hide_index=True)
+            names47 = list(st.session_state['cycle_cases'])
+            pick47 = st.selectbox('Показати варіант', names47, index=min(3, len(names47) - 1), key='cycle_pick')
+            case47 = st.session_state['cycle_cases'][pick47]
+            prof47, sum47 = case47['profile'], case47['summary']
+            st.info(cycle_night_text(prof47, sum47, base30))
+            charts47 = cycle_charts(prof47, case47['design'], base30, sum47)
+            for key47, title47 in (('moisture', 'Графік Ц.1 — вологість продукту: кожен спад — одна партія'), ('heat', 'Графік Ц.2 — звідки теплота для сушіння'),
+                                   ('tank', 'Графік Ц.3 — температура бака'), ('battery', 'Графік Ц.4 — заряд АКБ')):
+                st.markdown(f'**{title47}**')
+                st.altair_chart(charts47[key47])
+            st.caption('Сірим показано нічний режим.')
+            batch47 = cycle_batches(prof47, sum47)
+            st.session_state['cycle_batches'], st.session_state['cycle_profile'] = batch47, prof47
+            st.markdown('**Партії**')
+            st.dataframe(batch47.round(2), hide_index=True)
+            st.caption('АКБ покриває одну ніч, а ФЕМ виробляють не менше, ніж споживає сушарка, за розрахункової погоди етапу 39; решту пораховано за фактичною. Новий продукт має зовнішню температуру. '
+                       'Незавершену наприкінці ряду партію до висушених не зараховано. '
+                       f"{'RH повітря поза межами формули Page (20–60 %)' if MAT['key'] == 'wheat' else 'Умови поза областю дослідів Midilli'} — {sum47['page_extrapolation_pct']:.0f} % часу сушіння. "
+                       'Щоб побачити й другу ніч, задай у вкладці 2 тривалість 48 год і повтори етапи 26–28.')
+            c = st.columns(3)
+            with c[0]:
+                stage30_csv('CSV: порівняння варіантів', st.session_state['cycle_table'], 'cycle_compare.csv')
+            with c[1]:
+                stage30_csv('CSV: партії', batch47, 'cycle_batches.csv')
+            with c[2]:
+                stage30_csv('CSV: часовий ряд', prof47, 'cycle_profile.csv')
