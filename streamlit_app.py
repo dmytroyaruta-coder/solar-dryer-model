@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections import namedtuple
 from datetime import date, datetime, time, timedelta
 from io import BytesIO
 from typing import Any
@@ -416,6 +417,48 @@ def is_day_mode(
         return day_start <= current < day_end
 
     return current >= day_start or current < day_end
+
+
+SunDay = namedtuple("SunDay", "g_on tail_h")  # денний режим за сонцем: поріг, Вт/м², і час після сонця, год
+
+
+def day_flags(index, hourly, day_start, day_end) -> list:
+    """
+    Денні інтервали ряду. Якщо day_start — SunDay, діє формула 35.6: день триває, доки за останні tail_h годин
+    горизонтальна опроміненість хоч раз була не меншою за g_on. Інакше межі задано годинником.
+    """
+    index = pd.DatetimeIndex(index)
+    if not isinstance(day_start, SunDay):
+        return [is_day_mode(t, day_start, day_end) for t in index]
+    step = index[1] - index[0] if len(index) > 1 else pd.Timedelta(minutes=10)
+    back = round(pd.Timedelta(hours=float(day_start.tail_h)) / step)
+    grid = pd.date_range(end=index[-1], periods=len(index) + back, freq=step)
+    sun = pd.to_numeric(hourly["ALLSKY_SFC_SW_DWN"], errors="coerce")
+    on = (sun.reindex(sun.index.union(grid)).ffill().reindex(grid) >= float(day_start.g_on)).astype(float)
+    return [bool(x) for x in on.rolling(back + 1, min_periods=1).max().iloc[back:]]
+
+
+def day_names(flags) -> list:
+    return ["Денний режим" if x else "Нічний режим" for x in flags]
+
+
+def day_windows_text(modes: pd.Series) -> str:
+    """Межі денного режиму за добами: «01.09 08:00–20:00»."""
+    day, out = modes.eq("Денний режим"), []
+    step = modes.index[1] - modes.index[0]
+    for _, x in day.groupby((day != day.shift()).cumsum()):
+        if x.iloc[0]:
+            out.append(f"{x.index[0]:%d.%m %H:%M}–{x.index[-1] + step:%H:%M}")
+    return "; ".join(out) or "сонця не вистачає"
+
+
+def sun_modes_loaded(timeline: pd.DataFrame, day_start):
+    """Режими із завантаженого ряду погоди, якщо він відповідає цій часовій шкалі; None — погоди ще немає або межі задано годинником."""
+    w = st.session_state.get("weather_model")
+    if not isinstance(day_start, SunDay) or w is None or len(w) != len(timeline):
+        return None
+    same = w.index[0].replace(tzinfo=None) == timeline.index[0].replace(tzinfo=None) and w.index[-1].replace(tzinfo=None) == timeline.index[-1].replace(tzinfo=None)
+    return w["operating_mode"].to_numpy() if same else None
 
 
 def build_process_timeline(
@@ -9849,10 +9892,11 @@ def cycle_extend_base(b, days, latitude, longitude, day_start, day_end, hourly=N
     start = b['index'][-1] + step
     end = start + pd.Timedelta(days=int(days))
     idx = pd.date_range(start=start, end=end, freq=step, inclusive='left')
-    line = pd.DataFrame({'operating_mode': ['Денний режим' if is_day_mode(t, day_start, day_end) else 'Нічний режим' for t in idx],
-                         'elapsed_hours': (idx - b['index'][b['n0']]).total_seconds() / 3600.0}, index=idx)
     if hourly is None:
-        hourly = fetch_nasa_power(float(latitude), float(longitude), start.isoformat(), end.isoformat(), str(start.tz))[0]
+        back = pd.Timedelta(hours=float(day_start.tail_h)) if isinstance(day_start, SunDay) else pd.Timedelta(0)
+        hourly = fetch_nasa_power(float(latitude), float(longitude), (start - back).isoformat(), end.isoformat(), str(start.tz))[0]
+    line = pd.DataFrame({'operating_mode': day_names(day_flags(idx, hourly, day_start, day_end)),
+                         'elapsed_hours': (idx - b['index'][b['n0']]).total_seconds() / 3600.0}, index=idx)
     air = calculate_psychrometric_state(build_10min_weather(hourly, line))
     col, p = b['col'], b['params']
 
@@ -10699,7 +10743,8 @@ STAGE_FORMULAS = {
         ('35.2', 'увімкнення сушіння й розряду', 'X̄>X_{кін}  і  T_{вх}≥T_{вх,min}', '$X̄$ — середній вологовміст партії; $T_{вх}$ — досяжна температура повітря перед продуктом, °C.'),
         ('35.3', 'увімкнення ТЕН', 'T_{в}<T_{суш}+ΔT_{HX,розр}  і  (P_{ФЕМ}>P_{нав}  або  SOC>SOC_{ТЕН})', 'ТЕН працює лише до завершення сушіння партії та не раніше заданого випередження.'),
         ('35.4', 'режим заряду: узгодження потоків за заявкою', 'Q_{2}k_{2}+Q_{6}k_{6}≥Q_{4}k_{4}+Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{2}$ — теплота колектора; $Q_{6}$ — теплота повітря з довкілля; $Q_{4}$ — накопичена баком; $Q_{9}$ — повернена в довкілля; $Q_{погл}$ — поглинута продуктом; $Q_{втр}$ — втрати.'),
-        ('35.5', 'режим розряду: узгодження потоків за заявкою', 'Q_{4}k_{4}+Q_{5}k_{5}+Q_{6}k_{6}≥Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{4}$ — теплота, віддана баком; $Q_{5}$ — теплота ТЕН. У моделі всі $k_{i}$ = 1, теплоту вентилятора й колектора під час розряду враховано окремо.')],
+        ('35.5', 'режим розряду: узгодження потоків за заявкою', 'Q_{4}k_{4}+Q_{5}k_{5}+Q_{6}k_{6}≥Q_{9}k_{9}+Q_{погл}k_{погл}+Q_{втр}k_{втр}', '$Q_{4}$ — теплота, віддана баком; $Q_{5}$ — теплота ТЕН. У моделі всі $k_{i}$ = 1, теплоту вентилятора й колектора під час розряду враховано окремо.'),
+        ('35.6', 'денний режим за сонцем', 't−t_{с}≤τ_{дод},    G(t_{с})≥G_{вкл}', '$t$ — поточний час; $t_{с}$ — останній момент, коли сонця було досить; $G$ — сумарна опроміненість горизонтальної поверхні, Вт/м²; $G_{вкл}$ — поріг; $τ_{дод}$ — час сушіння після сонця, год (вкладка 2). Решта часу — нічний режим. Без цього правила межі задає годинник.')],
     36: [
         ('36.1', 'активність води продукту (обернена формула 13.1)', 'a_{w}=r/(1+r),    r=[X/(C_{1}+C_{2}T_{p})]^{C_{3}}', '$a_{w}$ — рівноважна відносна вологість повітря над продуктом, частка. Коефіцієнти $C_{1}$–$C_{3}$ — з етапу 13 для вибраного продукту.'),
         ('36.2', 'вологовміст повітря камери', 'd_{кам}=(β_{з}A_{з}d_{з}+ṁ_{вент}d_{a}+Σβ_{ст}A_{ст}d_{нас,ст})/(β_{з}A_{з}+ṁ_{вент}+Σβ_{ст}A_{ст})', '$β=h/c_{p}$ — коефіцієнт масовіддачі за аналогією Льюїса, кг/(м²·с); стінка входить до сум лише тоді, коли на ній конденсується волога.'),
@@ -11102,23 +11147,35 @@ with tab_process:
             help="Вивантажити суху партію й завантажити свіжу.",
         ))
 
+    day_by_sun = st.radio(
+        "Коли дозволено сушити", ["Автоматично за сонцем", "За годинником"], horizontal=True, key="day_rule",
+        help="Колектор в обох випадках вмикається сам, коли дає корисну теплоту.",
+    ) == "Автоматично за сонцем"
+
     r1, r2, r3 = st.columns(3)
 
-    with r1:
-        day_start_time = st.time_input(
+    if day_by_sun:
+        day_start_time, day_end_time = SunDay(
+            float(r1.number_input("Сонце є від, Вт/м² (припущення)", min_value=10.0, max_value=400.0, value=50.0, step=10.0, key="day_sun_g",
+                                  help="Сумарна опроміненість горизонтальної поверхні. На установці це показ датчика освітленості.")),
+            float(r2.number_input("Сушити після сонця, год (припущення)", min_value=0.0, max_value=6.0, value=1.0, step=0.5, key="day_sun_tail",
+                                  help="Використовує залишок теплоти бака. За довшого часу бак вистигає, і вранці сушіння починається пізніше.")),
+        ), None
+    else:
+        day_start_time = r1.time_input(
             "Початок денного режиму",
             value=time(8, 0),
             step=600,
             key="day_start_time",
         )
-
-    with r2:
-        day_end_time = st.time_input(
+        day_end_time = r2.time_input(
             "Завершення денного режиму",
             value=time(20, 0),
             step=600,
             key="day_end_time",
         )
+    # Довжину ряду для однієї партії обирають до завантаження погоди, тому за сонцем для неї беруть звичайний день 08:00–20:00.
+    span_start, span_end = (time(8, 0), time(20, 0)) if day_by_sun else (day_start_time, day_end_time)
 
     with r3:
         model_step_minutes = st.selectbox(
@@ -11128,11 +11185,15 @@ with tab_process:
             key="model_step_minutes",
         )
 
+    if day_by_sun:
+        st.caption("Денний режим починається й закінчується сам (формула 35.6), нічний — решту часу. "
+                   "Обладнання підбирається за звичайний день 08:00–20:00.")
+
     advice_slot = st.container()
 
     # Ряд погоди для етапів 3–33 охоплює одну партію, ніч і наступний день; далі його подовжує розрахунок завантажень.
     process_duration_hours = process_auto_hours(
-        datetime.combine(process_start_date, process_start_time), int(model_step_minutes), day_start_time, day_end_time,
+        datetime.combine(process_start_date, process_start_time), int(model_step_minutes), span_start, span_end,
         1.2 * process_batch_estimate_h(product, float(st.session_state.get("stage14_air_velocity_m_s", PRODUCT_WIDGET_DEFAULTS[MAT["key"]]["stage14_air_velocity_m_s"])),
                                        float(st.session_state.get("layer_thickness_geometry_m", PRODUCT_WIDGET_DEFAULTS[MAT["key"]]["layer_thickness_geometry_m"]))),
     )
@@ -11152,12 +11213,18 @@ with tab_process:
             start_local=preview_start,
             duration_hours=process_duration_hours,
             step_minutes=model_step_minutes,
-            day_start=day_start_time,
-            day_end=day_end_time,
+            day_start=span_start,
+            day_end=span_end,
         )
     except Exception as exc:
         st.error(str(exc))
         st.stop()
+
+    preview_modes = sun_modes_loaded(preview_timeline, day_start_time)
+    if preview_modes is not None:
+        preview_timeline["operating_mode"] = preview_modes
+    elif day_by_sun:
+        st.caption("Межі дня з’являться після завантаження погоди у вкладці 3. Поки що показано попередній день 08:00–20:00.")
 
     preview_summary = summarize_process_timeline(
         preview_timeline,
@@ -11193,8 +11260,8 @@ with tab_process:
                 "Початок процесу",
                 "Кінець ряду погоди для однієї партії",
                 "Довжина цього ряду (обирає програма)",
-                "Початок денного режиму",
-                "Завершення денного режиму",
+                "Денний режим",
+                "Як визначено",
                 "Тривалість активного денного режиму",
                 "Тривалість нічного режиму",
                 "Кількість розрахункових інтервалів",
@@ -11203,8 +11270,8 @@ with tab_process:
                 f"{process_start_date} {process_start_time:%H:%M}",
                 f"{process_end_preview.date()} {process_end_preview.time():%H:%M}",
                 f"{process_duration_hours:.1f} год",
-                f"{day_start_time:%H:%M}",
-                f"{day_end_time:%H:%M}",
+                day_windows_text(preview_timeline["operating_mode"]),
+                "за годинником" if not day_by_sun else f"за сонцем: від {day_start_time.g_on:.0f} Вт/м² і ще {day_start_time.tail_h:g} год" if preview_modes is not None else "попередньо, погоди ще немає",
                 f"{preview_summary['day_hours']:.1f} год",
                 f"{preview_summary['night_hours']:.1f} год",
                 preview_summary["intervals"],
@@ -11291,8 +11358,8 @@ with tab_weather:
             start_local=start_local,
             duration_hours=process_duration_hours,
             step_minutes=model_step_minutes,
-            day_start=day_start_time,
-            day_end=day_end_time,
+            day_start=span_start,
+            day_end=span_end,
         )
     except Exception as exc:
         st.error(str(exc))
@@ -11358,6 +11425,7 @@ with tab_weather:
                     nasa_hourly=nasa_hourly,
                     timeline=model_timeline,
                 )
+                weather_model["operating_mode"] = day_names(day_flags(weather_model.index, nasa_hourly, day_start_time, day_end_time))
 
             except Exception as exc:
                 st.error(str(exc))
@@ -11370,6 +11438,7 @@ with tab_weather:
                     parameter_metadata
                 )
                 st.session_state["weather_timezone"] = timezone_name
+                st.session_state["weather_day_rule"] = repr((day_start_time, day_end_time))
 
     if "weather_model" in st.session_state:
         nasa_hourly = st.session_state["nasa_hourly"]
@@ -11377,6 +11446,8 @@ with tab_weather:
 
         if len(weather_model) != len(model_timeline):
             st.warning("Програма змінила довжину ряду погоди. Натисни «Завантажити NASA POWER» ще раз і повтори етапи 20, 25–29.")
+        elif st.session_state.get("weather_day_rule") != repr((day_start_time, day_end_time)):
+            st.warning("Межі денного режиму змінено. Натисни «Завантажити NASA POWER» ще раз і повтори етапи 20, 25–29.")
 
         st.success(
             st.session_state["nasa_status"]
@@ -11697,9 +11768,13 @@ with tab_removal:
             start_local=removal_start,
             duration_hours=process_duration_hours,
             step_minutes=model_step_minutes,
-            day_start=day_start_time,
-            day_end=day_end_time,
+            day_start=span_start,
+            day_end=span_end,
         )
+
+        removal_modes = sun_modes_loaded(removal_timeline, day_start_time)
+        if removal_modes is not None:
+            removal_timeline["operating_mode"] = removal_modes
 
         removal_profile, removal_summary = (
             calculate_required_moisture_removal_profile(
@@ -18812,15 +18887,17 @@ with tab_heat_exchanger:
         st.info(str(exc30) if isinstance(exc30, ValueError) else f'Немає даних попередніх етапів: {exc30}')
     if base30 is not None:
         import hashlib
-        finger30 = hashlib.sha256(repr((sorted((k, repr(v)) for k, v in base30.items()), mode30, share30, night30, night_dry30, opt30, loads_count, reload_hours)).encode()).hexdigest()
+        finger30 = hashlib.sha256(repr((sorted((k, repr(v)) for k, v in base30.items()), mode30, share30, night30, night_dry30, opt30, loads_count, reload_hours, day_start_time, day_end_time)).encode()).hexdigest()
         if st.session_state.get('stage30_fingerprint') != finger30:
             for k in STAGE30_RESULT_KEYS:
                 st.session_state.pop(k, None)
+            # Обладнання підбирають за звичайний день (за годинником), а сонце керує лише роботою: інакше заради ранньої години зростали б бак і ФЕМ.
+            size30 = dict(base30, day=[False] * base30['n0'] + [is_day_mode(t, span_start, span_end) for t in base30['index'][base30['n0']:]])
             try:
                 with st.spinner('Розрахунок етапів 30–46…'):
                     best30 = None
                     if mode30.startswith('Підібрати'):
-                        table42, best30 = stage42_optimize(base30, share30 / 100, opt30['v'], opt30['t'], opt30['a'], opt30['w'], opt30['spread'], night=night30)
+                        table42, best30 = stage42_optimize(size30, share30 / 100, opt30['v'], opt30['t'], opt30['a'], opt30['w'], opt30['spread'], night=night30)
                         st.session_state['stage42_table'] = table42
                         if best30 is None:
                             raise ValueError('Жоден варіант не задовольняє обмеження етапу 42. Додай більшу площу колектора, зменш вимогу до розрахункової погоди '
@@ -18830,12 +18907,12 @@ with tab_heat_exchanger:
                     else:
                         point30 = {}
                     # Яблука вночі сохнуть, доки вистачає теплоти бака; сам бак підбирається за денною потребою.
-                    sized30 = stage39_size_tank(base30, share30 / 100, night=night30, allow_night_drying=night_dry30 and MAT['key'] == 'wheat', **point30)
+                    sized30 = stage39_size_tank(size30, share30 / 100, night=night30, allow_night_drying=night_dry30 and MAT['key'] == 'wheat', **point30)
                     if sized30 is None:
                         raise ValueError(f"За розрахункової погоди ({100 * params30['design_sun']:.0f} % випромінювання) бак не прогрівається для швидкості "
                                          f"{point30.get('v', base30['v']):.2f} м/с. Обери автоматичний підбір, меншу швидкість або більшу площу колектора.")
                     more30 = loads_weather(base30, latitude, longitude, day_start_time, day_end_time)
-                    design30 = stage39_complete_design(base30, sized30[0], night=night30, allow_night_drying=night_dry30, cycle=(more30, reload_hours, loads_count))
+                    design30 = stage39_complete_design(size30, sized30[0], night=night30, allow_night_drying=night_dry30, cycle=(more30, reload_hours, loads_count))
                     prof38, sum38 = simulate_dryer_stage38(base30, design30, night=night30, allow_night_drying=night_dry30, exergy=True)
                     rows36 = []
                     for mode36 in NIGHT_MODES:
